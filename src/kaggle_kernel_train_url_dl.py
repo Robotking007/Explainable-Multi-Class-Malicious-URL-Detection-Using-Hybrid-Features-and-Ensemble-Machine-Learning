@@ -363,6 +363,7 @@ def main():
         TensorDataset(torch.tensor(X_train_s, dtype=torch.float32), torch.tensor(y_train, dtype=torch.long)),
         batch_size=1024,
         shuffle=True,
+        drop_last=len(y_train) % 1024 == 1,
     )
     test_loader = DataLoader(
         TensorDataset(torch.tensor(X_test_s, dtype=torch.float32), torch.tensor(y_test, dtype=torch.long)),
@@ -377,7 +378,8 @@ def main():
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
     log(f"Training HybridURLNet ({model.num_classes} classes, {sum(p.numel() for p in model.parameters()):,} params) for {epochs} epochs on {device}...")
-    best_f1 = 0.0
+    best_f1 = -1.0
+    best_predictions = []
     best_weights = None
 
     for epoch in range(1, epochs + 1):
@@ -411,6 +413,7 @@ def main():
 
         if f1 > best_f1:
             best_f1 = f1
+            best_predictions = t_preds
             best_weights = {k: v.cpu().clone() for k, v in model.state_dict().items()}
 
     if best_weights:
@@ -430,7 +433,10 @@ def main():
     joblib.dump(le, OUT_DIR / "url_dl_label_encoder.joblib")
 
     # Metrics
-    rep = classification_report(t_trues, t_preds, target_names=[label_mapping[i] for i in range(num_classes)], output_dict=True, zero_division=0)
+    rep = classification_report(
+        y_test, best_predictions, labels=list(label_mapping),
+        target_names=list(label_mapping.values()), output_dict=True, zero_division=0,
+    )
     with open(OUT_DIR / "url_dl_metrics.json", "w") as f:
         json.dump(rep, f, indent=2)
 

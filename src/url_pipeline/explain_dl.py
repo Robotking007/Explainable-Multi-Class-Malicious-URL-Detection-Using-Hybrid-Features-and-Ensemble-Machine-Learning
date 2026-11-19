@@ -89,6 +89,7 @@ def predict_url_dl(
         probs_tensor = model.predict_proba(x_tensor)[0]
         pred_idx = int(torch.argmax(probs_tensor).item())
         confidence = float(probs_tensor[pred_idx].item())
+        base_logit = float(model(torch.zeros_like(x_tensor))[0, pred_idx].item())
 
     predicted_class = label_mapping.get(pred_idx, str(pred_idx))
     probabilities = {
@@ -104,13 +105,12 @@ def predict_url_dl(
             class_shap = shap_values[pred_idx][0]
         else:
             class_shap = shap_values[0, :, pred_idx]
-    except Exception as e:
-        # Fallback to simple sensitivity attribution if gradient explainer encounters version quirks
-        class_shap = np.zeros(len(feature_names))
+    except Exception:
+        class_shap = None
 
     # Format top features
     top_features = []
-    indices = np.argsort(np.abs(class_shap))[::-1][:top_k]
+    indices = np.argsort(np.abs(class_shap))[::-1][:top_k] if class_shap is not None else []
     for idx in indices:
         feat_name = feature_names[idx]
         attr = float(class_shap[idx])
@@ -121,7 +121,7 @@ def predict_url_dl(
             "value": round(val, 4),
         })
 
-    net_push = float(np.sum(class_shap))
+    net_push = round(float(np.sum(class_shap)), 4) if class_shap is not None else None
 
     result: Dict[str, Any] = {
         "url": url,
@@ -129,8 +129,8 @@ def predict_url_dl(
         "confidence": round(confidence, 4),
         "probabilities": probabilities,
         "top_features": top_features,
-        "base_value": round(1.0 / len(probabilities), 4),
-        "net_push": round(net_push, 4),
+        "base_value": round(base_logit, 4),
+        "net_push": net_push,
         "explanation_model": explanation_note,
         "model_type": "deep_learning",
     }

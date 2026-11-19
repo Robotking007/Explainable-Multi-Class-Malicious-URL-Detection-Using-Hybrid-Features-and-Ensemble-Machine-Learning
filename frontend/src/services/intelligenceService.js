@@ -37,7 +37,7 @@ function normalizeIntelligenceResponse(data, originalUrl) {
   return {
     url: data.url || originalUrl,
     domain: data.domain || extractDomain(originalUrl),
-    domainAge: data.domain_age_days
+    domainAge: data.domain_age_days != null
       ? `${data.domain_age_days} days`
       : data.domain_age || 'Not Available',
     whois: {
@@ -53,7 +53,7 @@ function normalizeIntelligenceResponse(data, originalUrl) {
       asName: data.as_name || data.network?.as_name || 'N/A',
       prefix: data.prefix || data.network?.prefix || 'N/A',
       geo: {
-        country: data.geo?.country || data.country || 'Unknown',
+        country: data.network?.geo?.country || data.geo?.country || data.country || 'Unknown',
         city: data.geo?.city || data.city || 'Unknown',
         coordinates: data.geo?.loc || null
       }

@@ -37,6 +37,8 @@ def train_model(
     epochs: int = 5,
     batch_size: int = 1024,
 ) -> dict:
+    if epochs < 1 or batch_size < 2:
+        raise ValueError("epochs must be positive and batch_size must be at least two")
     t_start = time.time()
     in_path = Path(input_path) if input_path else STAGED_PATH
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
@@ -82,6 +84,7 @@ def train_model(
         TensorDataset(torch.tensor(X_train_s, dtype=torch.float32), torch.tensor(y_train, dtype=torch.long)),
         batch_size=batch_size,
         shuffle=True,
+        drop_last=len(y_train) % batch_size == 1,
     )
     test_loader = DataLoader(
         TensorDataset(torch.tensor(X_test_s, dtype=torch.float32), torch.tensor(y_test, dtype=torch.long)),
@@ -95,7 +98,9 @@ def train_model(
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
     print(f"Training HybridURLNet for {epochs} epochs...")
-    best_f1 = 0.0
+    best_f1 = -1.0
+    best_predictions = []
+    best_accuracy = 0.0
     best_weights = None
 
     for epoch in range(1, epochs + 1):
@@ -128,6 +133,8 @@ def train_model(
 
         if f1 > best_f1:
             best_f1 = f1
+            best_accuracy = acc
+            best_predictions = t_preds
             best_weights = {k: v.cpu().clone() for k, v in model.state_dict().items()}
 
     if best_weights:
@@ -148,7 +155,8 @@ def train_model(
     joblib.dump(le, MODEL_DIR / "url_dl_label_encoder.joblib")
 
     rep = classification_report(
-        t_trues, t_preds,
+        y_test, best_predictions,
+        labels=list(label_mapping),
         target_names=[label_mapping[i] for i in range(num_classes)],
         output_dict=True,
         zero_division=0,
@@ -162,7 +170,7 @@ def train_model(
     summary = {
         "status": "TRAINED",
         "model_path": str(model_save_path),
-        "accuracy": round(acc, 4),
+        "accuracy": round(best_accuracy, 4),
         "macro_f1": round(best_f1, 4),
         "device": str(device),
         "elapsed_seconds": round(elapsed, 2),

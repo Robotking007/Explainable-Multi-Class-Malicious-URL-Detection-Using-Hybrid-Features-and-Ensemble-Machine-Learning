@@ -102,6 +102,7 @@ export const ThreatAnalyzer = () => {
         type: 'URL',
         url: result.url,
         classification: result.classification,
+        model_type: result.modelType,
         riskLevel: result.riskLevel,
         confidence: result.confidence,
         timestamp: result.timestamp,
@@ -169,16 +170,18 @@ export const ThreatAnalyzer = () => {
         (progress) => setUploadProgress(progress)
       );
       setMalwareResult(result);
-      addScan({
-        id: result.id,
-        type: 'MALWARE',
-        fileName: result.fileName,
-        moduleName: result.module?.name,
-        classification: result.predictedFamily,
-        riskLevel: result.riskLevel,
-        confidence: result.confidence,
-        timestamp: result.timestamp
-      });
+      if (!result.hashOnly) {
+        addScan({
+          id: result.id,
+          type: 'MALWARE',
+          fileName: result.fileName,
+          moduleName: result.module?.name,
+          classification: result.predictedFamily,
+          riskLevel: result.riskLevel,
+          confidence: result.confidence,
+          timestamp: result.timestamp
+        });
+      }
     } catch (err) {
       setMalwareError(err);
     } finally {
@@ -565,7 +568,7 @@ export const ThreatAnalyzer = () => {
             >
               <UploadCloud className="w-12 h-12 text-violet-400 mx-auto mb-3" />
               <h3 className="text-sm font-semibold text-slate-200">
-                Drag and drop your malware dump or binary sample here
+                Drag and drop a file to calculate its SHA-256 hash
               </h3>
               <p className="text-xs text-slate-500 mt-1">
                 Accepted types for selected module: {MALWARE_MODULES.find((m) => m.id === selectedModule)?.acceptedExtensions.join(', ')}
@@ -612,12 +615,12 @@ export const ThreatAnalyzer = () => {
                   {malwareLoading ? (
                     <>
                       <RefreshCw className="w-4 h-4 animate-spin" />
-                      <span>Running Neural Classifier...</span>
+                      <span>Calculating SHA-256...</span>
                     </>
                   ) : (
                     <>
                       <Binary className="w-4 h-4" />
-                      <span>Start Malware Inference</span>
+                      <span>Calculate SHA-256</span>
                     </>
                   )}
                 </button>
@@ -628,9 +631,7 @@ export const ThreatAnalyzer = () => {
           {/* Upload Progress */}
           {malwareLoading && (
             <LoadingSpinner
-              message={`Running ${MALWARE_MODULES.find((m) => m.id === selectedModule)?.name}`}
-              subtext="Parsing bytecode headers, VAD trees, and sequential API transitions..."
-              step="Forward Pass"
+              message="Calculating SHA-256"
             />
           )}
 
@@ -648,31 +649,40 @@ export const ThreatAnalyzer = () => {
             <div className="soc-card p-6 border-l-4 border-l-violet-500 space-y-6">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-800">
                 <div>
-                  <span className="text-[11px] font-mono text-slate-400">ANALYZED SAMPLE</span>
+                  <span className="text-[11px] font-mono text-slate-400">FILE</span>
                   <h3 className="text-base font-bold font-mono text-violet-300">{malwareResult.fileName}</h3>
                   <span className="text-xs text-slate-400 font-mono">Module: {malwareResult.module?.name}</span>
                 </div>
-                <StatusBadge status={malwareResult.riskLevel} size="lg" />
+                {!malwareResult.hashOnly && <StatusBadge status={malwareResult.riskLevel} size="lg" />}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 font-mono text-xs">
-                <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
-                  <span className="text-slate-400 uppercase text-[10px] block">Predicted Family</span>
-                  <span className="text-base font-bold text-slate-100 block mt-1">{malwareResult.predictedFamily}</span>
+              {malwareResult.hashOnly ? (
+                <div className="space-y-2 text-sm text-slate-300">
+                  <p>{
+                    malwareResult.explainability
+                  }</p>
+                  <p className="font-mono break-all">SHA-256 { malwareResult.sha256 }</p>
                 </div>
-                <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
-                  <span className="text-slate-400 uppercase text-[10px] block">Confidence</span>
-                  <span className="text-base font-bold text-violet-400 block mt-1">
-                    {malwareResult.confidence !== null
-                      ? `${(malwareResult.confidence * (malwareResult.confidence <= 1 ? 100 : 1)).toFixed(1)}%`
-                      : 'N/A'}
-                  </span>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 font-mono text-xs">
+                  <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-slate-400 uppercase text-[10px] block">Predicted Family</span>
+                    <span className="text-base font-bold text-slate-100 block mt-1">{malwareResult.predictedFamily}</span>
+                  </div>
+                  <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-slate-400 uppercase text-[10px] block">Confidence</span>
+                    <span className="text-base font-bold text-violet-400 block mt-1">
+                      {malwareResult.confidence !== null
+                        ? `${(malwareResult.confidence * (malwareResult.confidence <= 1 ? 100 : 1)).toFixed(1)}%`
+                        : 'N/A'}
+                    </span>
+                  </div>
+                  <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-slate-400 uppercase text-[10px] block">Pipeline Hash</span>
+                    <span className="text-xs text-slate-300 block mt-1 truncate">{malwareResult.sha256}</span>
+                  </div>
                 </div>
-                <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
-                  <span className="text-slate-400 uppercase text-[10px] block">Pipeline Hash</span>
-                  <span className="text-xs text-slate-300 block mt-1 truncate">{malwareResult.sha256}</span>
-                </div>
-              </div>
+              )}
             </div>
           )}
         </div>

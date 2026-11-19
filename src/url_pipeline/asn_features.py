@@ -60,7 +60,7 @@ CYMRU_HOST = "whois.cymru.com"
 CYMRU_PORT = 43
 
 
-def resolve_ip(domain: str, timeout: float = 3.0) -> str | None:
+def resolve_ip(domain: str) -> str | None:
     """DNS A-record resolution for a registered domain. Returns None on any
     failure (NXDOMAIN, timeout, no A record) -- a domain that doesn't
     resolve is itself a signal (matches WHOIS's whois_available=0 pattern),
@@ -68,13 +68,8 @@ def resolve_ip(domain: str, timeout: float = 3.0) -> str | None:
     if not domain:
         return None
     try:
-        old_timeout = socket.getdefaulttimeout()
-        socket.setdefaulttimeout(timeout)
-        try:
-            return socket.gethostbyname(domain)
-        finally:
-            socket.setdefaulttimeout(old_timeout)
-    except Exception:
+        return socket.gethostbyname(domain)
+    except OSError:
         return None
 
 
@@ -101,6 +96,7 @@ def cymru_bulk_lookup(ips: list[str], timeout: float = 10.0) -> dict[str, dict]:
     except Exception:
         return {}
 
+    requested_ips = set(ips)
     results: dict[str, dict] = {}
     for line in raw.splitlines():
         if "|" not in line or line.strip().lower().startswith("as"):
@@ -109,10 +105,8 @@ def cymru_bulk_lookup(ips: list[str], timeout: float = 10.0) -> dict[str, dict]:
         if len(parts) < 6:
             continue
         as_number, ip, bgp_prefix, cc, registry = parts[0], parts[1], parts[2], parts[3], parts[4]
-        if ip not in ips and ip not in results:
-            # Cymru echoes back the queried IP verbatim in normal operation;
-            # this branch only guards against an unexpected/malformed reply.
-            pass
+        if ip not in requested_ips:
+            continue
         try:
             asn_int = int(as_number)
         except ValueError:
@@ -127,6 +121,7 @@ def cymru_bulk_lookup(ips: list[str], timeout: float = 10.0) -> dict[str, dict]:
             "asn_available": 1,
             "asn": asn_int,
             "bgp_prefix_length": prefix_len,
+            "bgp_prefix": bgp_prefix if prefix_len else None,
             "registry": registry.lower(),
             "asn_country_code": cc.upper(),
         }
@@ -140,7 +135,7 @@ def get_asn_features(registered_domain: str, timeout: float = 3.0) -> dict:
     resolution/lookup failure. The resolved IP is included alongside the
     ASN_DEFAULTS keys purely for display (e.g. the frontend's Host
     Intelligence panel) -- it's not one of the trained model's features."""
-    ip = resolve_ip(registered_domain, timeout=timeout)
+    ip = resolve_ip(registered_domain)
     if ip is None:
         return {**ASN_DEFAULTS, "resolved_ip": ""}
     result = cymru_bulk_lookup([ip], timeout=timeout + 5.0)
@@ -156,5 +151,5 @@ def get_asn_features_for_url(url: str, timeout: float = 3.0) -> dict:
     import tldextract
     norm = normalize_url(url)
     ext = tldextract.extract(norm)
-    registered_domain = ext.registered_domain or (ext.domain + "." + ext.suffix if ext.suffix else "")
+    registered_domain = ext.top_domain_under_public_suffix or (ext.domain + "." + ext.suffix if ext.suffix else "")
     return get_asn_features(registered_domain, timeout=timeout)

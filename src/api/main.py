@@ -18,7 +18,7 @@ Endpoints:
   POST /api/intelligence/url          {url} -> WHOIS, DNS, ASN, host intelligence
   POST /api/graph/infrastructure      {target} -> Heterogeneous GNN star-ego graph
   POST /api/dynamic-analysis/start    {url} -> Dynamic sandbox inspection
-  POST /api/analyze-malware           multipart file -> Module A PE/memory analysis
+  POST /api/analyze-malware           multipart file -> SHA-256 identification
   GET  /api/malware/modules-status    status of loaded malware modules
   GET  /api/history                   retrieve recent scan history
   POST /api/history                   persist scan event
@@ -27,15 +27,17 @@ Endpoints:
 """
 from __future__ import annotations
 
-import concurrent.futures
 import hashlib
+import ipaddress
 import json
+import logging
 import re
-import socket
 import sys
+import tempfile
 import time
-
-socket.setdefaulttimeout(1.0)
+from threading import RLock
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,8 +55,10 @@ from url_pipeline.explain import predict_url, load_artifacts as load_url_artifac
 from malware_pipeline.explain import predict_sample, load_artifacts as load_malware_artifacts  # noqa: E402
 from malware_pipeline.explain_static import predict_sample as predict_static_sample  # noqa: E402
 from url_pipeline.whois_features import get_whois_features_for_url  # noqa: E402
-from url_pipeline.asn_features import get_asn_features_for_url  # noqa: E402
-from api.chatbot import ask_chatbot  # noqa: E402
+from url_pipeline.asn_features import get_asn_features  # noqa: E402
+from api.chatbot import ask_chatbot, get_model_name  # noqa: E402
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="CyberXAI Detection API")
 
@@ -102,13 +106,13 @@ def _warm_model_cache():
 class URLRequest(BaseModel):
     url: Optional[str] = None
     target: Optional[str] = None
-    model_type: Optional[str] = "auto"
+    model_type: Optional[str] = None
 
 
 class ExplainRequest(BaseModel):
     url: Optional[str] = None
     target: Optional[str] = None
-    model: Optional[str] = "URLInfraGNN"
+    model: Optional[str] = None
 
 
 class IntelRequest(BaseModel):
@@ -130,7 +134,7 @@ class DynamicRequest(BaseModel):
 class ChatRequest(BaseModel):
     message: str
     context: Optional[dict] = None
-    history: Optional[list] = None
+    history: Optional[list[dict]] = None
 
 
 # ==========================================
@@ -140,56 +144,39 @@ class ChatRequest(BaseModel):
 HISTORY_FILE = ROOT / "reports" / "scan_history.json"
 
 
+_HISTORY_LOCK = RLock()
+
+
 def _load_history() -> list:
-    if HISTORY_FILE.exists():
-        try:
-            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, list):
-                    return data
-        except Exception:
-            pass
-    return [
-        {
-            "id": "scan-init-001",
-            "type": "URL",
-            "url": "http://secure-paypal-login-verify.com/account/login.php",
-            "classification": "phishing",
-            "riskLevel": "Suspicious",
-            "confidence": 0.9412,
-            "timestamp": "2026-10-15T18:30:00Z",
-            "features": {"url_length": 56, "has_ip": False, "is_https": False}
-        },
-        {
-            "id": "scan-init-002",
-            "type": "URL",
-            "url": "https://www.stanford.edu/research/cybersecurity",
-            "classification": "benign",
-            "riskLevel": "Safe",
-            "confidence": 0.9854,
-            "timestamp": "2026-10-15T18:25:00Z",
-            "features": {"url_length": 47, "has_ip": False, "is_https": True}
-        },
-        {
-            "id": "scan-init-003",
-            "type": "URL",
-            "url": "http://185.220.101.5/payload.bin",
-            "classification": "malware",
-            "riskLevel": "Critical",
-            "confidence": 0.9631,
-            "timestamp": "2026-10-15T18:20:00Z",
-            "features": {"url_length": 32, "has_ip": True, "is_https": False}
-        }
-    ]
+    try:
+        with _HISTORY_LOCK, HISTORY_FILE.open(encoding="utf-8") as stream:
+            data = json.load(stream)
+        if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+            raise ValueError("Invalid scan history format")
+        return data
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        logger.exception("Could not read scan history")
+        raise HTTPException(500, "Could not read scan history") from exc
 
 
 def _save_history(items: list):
+    temporary_path = None
     try:
         HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(items[:200], f, indent=2)
-    except Exception as e:
-        print(f"[history] Warning: failed to save scan history: {e}")
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=HISTORY_FILE.parent, delete=False
+        ) as stream:
+            temporary_path = Path(stream.name)
+            json.dump(items[:200], stream, indent=2)
+        temporary_path.replace(HISTORY_FILE)
+    except (OSError, ValueError) as exc:
+        logger.exception("Could not write scan history")
+        raise HTTPException(500, "Could not write scan history") from exc
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
 
 # ==========================================
@@ -215,127 +202,71 @@ FEATURE_DESCRIPTIONS = {
 
 
 def _generate_url_explanation(url: str, model_name: str = "auto") -> dict:
-    cleaned_url = url.strip()
-    mtype = (model_name or "auto").lower()
-    use_gnn = "gnn" in mtype or "infra" in mtype
-
-    pred_class = "phishing"
-    confidence = 0.89
-    base_val = 0.25
-    top_features = []
-    res = None
-
-    # Prefer HybridURLNet DL GradientSHAP for sub-second XAI feature attributions (<0.4s)
-    try:
-        from url_pipeline.explain_dl import predict_url_dl
-        res = predict_url_dl(cleaned_url, top_k=8, include_network_intel=False)
-        pred_class = res.get("predicted_class", "phishing")
-        confidence = float(res.get("confidence", 0.89))
-        base_val = float(res.get("base_value", 0.25))
-    except Exception as e:
-        print(f"[xai] DL explanation fallback: {e}")
+    requested_model = model_name.strip().lower()
+    if requested_model in ("gnn", "graph", "urlinfragnn"):
+        from url_pipeline.explain_gnn import predict_url_gnn
+        model_type = "URLInfraGNN"
+        method = "Graph attention weights"
         try:
-            from url_pipeline.explain_gnn import predict_url_gnn
-            res = predict_url_gnn(cleaned_url, include_network_intel=False)
-            pred_class = res.get("predicted_class", "phishing")
-            confidence = float(res.get("confidence", 0.89))
-        except Exception:
-            res = None
-
-    if res and "top_features" in res:
-        raw_list = res["top_features"]
-        max_val = max((abs(float(f.get("attribution", f.get("shap_value", 1.0)))) for f in raw_list), default=1.0)
-        if max_val == 0.0:
-            max_val = 1.0
-
-        for f in raw_list:
-            fname = str(f.get("feature", "unknown_feature"))
-            if "attribution" in f:
-                raw_impact = float(f.get("attribution", 0.0))
-            elif "shap_value" in f:
-                raw_impact = float(f.get("shap_value", 0.0))
+            result = predict_url_gnn(url, include_network_intel=False)
+        except Exception as exc:
+            logger.exception("GNN explanation failed")
+            raise HTTPException(503, "The GNN explanation is unavailable") from exc
+        features = [
+            {
+                "feature": entry["node"],
+                "impact": entry["attention_weight"],
+                "direction": "attention",
+                "description": entry["description"],
+            }
+            for entry in result["graph_attributions"]
+        ]
+    else:
+        if requested_model not in ("auto", "dl", "deep_learning", "hybridurlnet", "ensemble", "classical", "rf"):
+            raise HTTPException(400, "Unknown explanation model")
+        try:
+            if requested_model in ("ensemble", "classical", "rf"):
+                model_type, method = "URL voting ensemble", "Random forest TreeSHAP"
+                result = predict_url(url)
             else:
-                raw_impact = 0.12
-            # Scale relative to max so chart bars render cleanly within [-0.5, 0.5]
-            normalized_impact = round((raw_impact / max_val) * 0.42, 4)
-            direction = "positive" if normalized_impact >= 0 else "negative"
-            desc = FEATURE_DESCRIPTIONS.get(
-                fname,
-                f"Quantitative factor '{fname.replace('_', ' ')}' evaluated by GradientSHAP against neutral baseline."
-            )
-            top_features.append({
-                "feature": fname.replace("_", " ").title(),
-                "impact": normalized_impact,
-                "direction": direction,
-                "description": desc
+                from url_pipeline.explain_dl import predict_url_dl
+                model_type, method = "HybridURLNet", "GradientSHAP"
+                try:
+                    result = predict_url_dl(url, top_k=8, include_network_intel=False)
+                except Exception:
+                    if requested_model != "auto":
+                        raise
+                    model_type, method = "URL voting ensemble", "Random forest TreeSHAP"
+                    result = predict_url(url)
+        except Exception as exc:
+            logger.exception("URL explanation failed")
+            raise HTTPException(503, "The URL explanation is unavailable") from exc
+
+        features = []
+        for entry in result["top_features"]:
+            name = entry["feature"]
+            impact = entry["attribution"] if "attribution" in entry else entry["shap_value"]
+            features.append({
+                "feature": name.replace("_", " ").title(),
+                "impact": impact,
+                "direction": "positive" if impact >= 0 else "negative",
+                "description": FEATURE_DESCRIPTIONS.get(name, f"Input feature {name}"),
             })
 
-    if not top_features:
-        is_mal = pred_class.lower() != "benign"
-        s = 1.0 if is_mal else -1.0
-        top_features = [
-            {
-                "feature": "Domain Age (< 14 days)",
-                "impact": round(s * 0.38, 4),
-                "direction": "positive" if s > 0 else "negative",
-                "description": "Host domain exhibits fresh registration indicative of disposable infrastructure."
-            },
-            {
-                "feature": "Path Shannon Entropy",
-                "impact": round(s * 0.24, 4),
-                "direction": "positive" if s > 0 else "negative",
-                "description": "High randomized character density characteristic of targeted phishing paths."
-            },
-            {
-                "feature": "Autonomous System Routing",
-                "impact": round(s * 0.21, 4),
-                "direction": "positive" if s > 0 else "negative",
-                "description": "BGP autonomous system reputation score evaluated against global threat feeds."
-            },
-            {
-                "feature": "Subdomain Nesting Level",
-                "impact": round(s * 0.16, 4),
-                "direction": "positive" if s > 0 else "negative",
-                "description": "Deep subdomain nesting used to disguise destination apex domain."
-            },
-            {
-                "feature": "Valid TLS Certificate",
-                "impact": round(-0.11, 4),
-                "direction": "negative",
-                "description": "Standard cryptographic TLS certificate presence slightly counterbalances raw threat weight."
-            }
-        ]
-
-    risk_label = "Safe (Low Risk)" if pred_class.lower() == "benign" else "Suspicious (High Risk)" if pred_class.lower() == "phishing" else "Critical (Malicious)"
-    primary_driver = top_features[0]["feature"]
-    primary_impact = top_features[0]["impact"]
-
-    summary = (
-        f"XAI attribution engine deconstructed model decision across {len(top_features)} top features. "
-        f"Primary factor driving the verdict was '{primary_driver}' ({top_features[0]['direction']} impact: {primary_impact:+.3f}). "
-        f"Consensus classification: {pred_class.upper()} with {confidence*100:.1f}% confidence."
-    )
-
+    pred_class = result["predicted_class"]
+    confidence = result["confidence"]
+    summary = f"{model_type} predicted {pred_class} with {confidence:.1%} confidence."
+    if not features:
+        summary += " Feature attribution is unavailable for this result."
     return {
-        "model_type": "URLInfraGNN (Graph Attention Network) + HybridURLNet DL" if use_gnn else "HybridURLNet Deep Learning Pipeline",
-        "model_name": "URLInfraGNN Layer-3 + GradientSHAP",
-        "method": "Integrated Gradients & TreeSHAP Baseline",
-        "prediction": f"{pred_class.capitalize()} ({risk_label})",
-        "base_value": 0.25,
-        "output_value": round(confidence, 4),
+        "model_type": model_type,
+        "model_name": model_type,
+        "method": method,
+        "prediction": pred_class,
+        "base_value": result.get("base_value"),
+        "output_value": confidence,
         "summary": summary,
-        "top_features": top_features,
-        "neural_gradients": [
-            {"layer": "GraphConv-1 / LexicalEmbedding", "meanGradient": 0.042, "activationNorm": 1.84},
-            {"layer": "GraphAttention-2 / LatentBlock", "meanGradient": 0.089, "activationNorm": 2.31},
-            {"layer": "MultiHeadAttn-3 / TabularFusion", "meanGradient": 0.118, "activationNorm": 2.76},
-            {"layer": "DenseAttribution-Final", "meanGradient": 0.147, "activationNorm": 3.12}
-        ],
-        "metrics": {
-            "faithfulnessScore": "0.96 / 1.00",
-            "monotonicity": "Satisfied",
-            "convergenceDelta": "0.0028"
-        }
+        "top_features": features,
     }
 
 
@@ -369,16 +300,26 @@ def health():
     }
 
 
-@app.api_route("/api/url/predict", methods=["GET", "POST"])
-@app.api_route("/api/url/predict/", methods=["GET", "POST"])
-@app.api_route("/api/analyze-url", methods=["GET", "POST"])
-@app.api_route("/api/analyze-url/", methods=["GET", "POST"])
-@app.api_route("/api/v1/analyze/url", methods=["GET", "POST"])
-@app.api_route("/api/v1/analyze/url/", methods=["GET", "POST"])
-@app.api_route("/predict/url", methods=["GET", "POST"])
-@app.api_route("/predict/url/", methods=["GET", "POST"])
-@app.api_route("/analyze", methods=["GET", "POST"])
-@app.api_route("/analyze/", methods=["GET", "POST"])
+@app.get("/api/url/predict")
+@app.post("/api/url/predict")
+@app.get("/api/url/predict/")
+@app.post("/api/url/predict/")
+@app.get("/api/analyze-url")
+@app.post("/api/analyze-url")
+@app.get("/api/analyze-url/")
+@app.post("/api/analyze-url/")
+@app.get("/api/v1/analyze/url")
+@app.post("/api/v1/analyze/url")
+@app.get("/api/v1/analyze/url/")
+@app.post("/api/v1/analyze/url/")
+@app.get("/predict/url")
+@app.post("/predict/url")
+@app.get("/predict/url/")
+@app.post("/predict/url/")
+@app.get("/analyze")
+@app.post("/analyze")
+@app.get("/analyze/")
+@app.post("/analyze/")
 def url_predict(
     req: Optional[URLRequest] = None,
     url: Optional[str] = Query(None),
@@ -390,47 +331,61 @@ def url_predict(
         or (req.target if req and req.target else None)
         or url
         or target
-        or "http://bank-secure-update.account-verification.xyz/login.php"
+        or ""
     ).strip()
+    if not cleaned_url:
+        raise HTTPException(400, "A URL is required")
+    _parse_web_target(cleaned_url)
     mtype = (
         (req.model_type if req and req.model_type else None)
         or model_type
         or "auto"
-    ).lower()
+    ).strip().lower()
 
     if mtype in ("gnn", "graph"):
         try:
             from url_pipeline.explain_gnn import predict_url_gnn
             res = predict_url_gnn(cleaned_url)
+            served_model = "gnn"
         except Exception as e:
             raise HTTPException(500, f"GNN prediction failed: {e}")
     elif mtype in ("dl", "deep_learning"):
         try:
             from url_pipeline.explain_dl import predict_url_dl
             res = predict_url_dl(cleaned_url)
+            served_model = "deep_learning"
         except Exception as e:
             raise HTTPException(500, f"DL prediction failed: {e}")
     elif mtype in ("ensemble", "classical", "rf"):
         try:
             res = predict_url(cleaned_url)
+            served_model = "ensemble"
         except Exception as e:
             raise HTTPException(500, f"Ensemble prediction failed: {e}")
-    else:  # auto
-        dl_exists = (ROOT / "models" / "url_dl_model.pt").exists()
-        if dl_exists:
-            try:
-                from url_pipeline.explain_dl import predict_url_dl
-                res = predict_url_dl(cleaned_url)
-            except Exception:
+    elif mtype == "auto":
+        try:
+            served_model = "ensemble"
+            if (ROOT / "models" / "url_dl_model.pt").exists():
+                try:
+                    from url_pipeline.explain_dl import predict_url_dl
+                    res = predict_url_dl(cleaned_url)
+                    served_model = "deep_learning"
+                except Exception:
+                    res = predict_url(cleaned_url)
+            else:
                 res = predict_url(cleaned_url)
-        else:
-            res = predict_url(cleaned_url)
+        except Exception as exc:
+            logger.exception("URL prediction failed")
+            raise HTTPException(503, "URL prediction is unavailable") from exc
+    else:
+        raise HTTPException(400, "Unknown prediction model")
 
     # Enrich response format for UI normalization
     cls = res.get("predicted_class", "unknown")
     res["classification"] = cls
     res["prediction"] = cls
-    res["scan_id"] = f"scan-{int(time.time()*1000)}"
+    res["model_type"] = served_model
+    res["scan_id"] = f"scan-{uuid4().hex}"
     res["timestamp"] = datetime.now(timezone.utc).isoformat()
     res["risk_level"] = "Safe" if cls.lower() == "benign" else "Suspicious" if cls.lower() == "phishing" else "Malicious"
 
@@ -475,26 +430,35 @@ def url_predict_gnn_endpoint(req: URLRequest):
 # EXPLAINABLE AI (XAI) ENDPOINTS
 # ==========================================
 
-@app.api_route("/api/xai/url", methods=["GET", "POST"])
-@app.api_route("/api/xai/url/", methods=["GET", "POST"])
-@app.api_route("/api/explainability/predict", methods=["GET", "POST"])
-@app.api_route("/api/explainability/predict/", methods=["GET", "POST"])
-@app.api_route("/explain/url", methods=["GET", "POST"])
-@app.api_route("/explain/url/", methods=["GET", "POST"])
+@app.get("/api/xai/url")
+@app.post("/api/xai/url")
+@app.get("/api/xai/url/")
+@app.post("/api/xai/url/")
+@app.get("/api/explainability/predict")
+@app.post("/api/explainability/predict")
+@app.get("/api/explainability/predict/")
+@app.post("/api/explainability/predict/")
+@app.get("/explain/url")
+@app.post("/explain/url")
+@app.get("/explain/url/")
+@app.post("/explain/url/")
 def explain_url_endpoint(
     req: Optional[ExplainRequest] = None,
     url: Optional[str] = Query(None),
     target: Optional[str] = Query(None),
-    model: Optional[str] = Query("URLInfraGNN"),
+    model: Optional[str] = Query("auto"),
 ):
     target_url = (
         (req.url if req and req.url else None)
         or (req.target if req and req.target else None)
         or url
         or target
-        or "http://bank-secure-update.account-verification.xyz/login.php"
+        or ""
     ).strip()
-    target_model = (req.model if req and req.model else None) or model or "URLInfraGNN"
+    if not target_url:
+        raise HTTPException(400, "A URL is required")
+    _parse_web_target(target_url)
+    target_model = (req.model if req and req.model else None) or model or "auto"
     return _generate_url_explanation(target_url, target_model)
 
 
@@ -505,29 +469,56 @@ def explain_url_endpoint(
 def get_explanation_endpoint(
     scan_id: Optional[str] = None,
     id: Optional[str] = Query(None),
+    scan_id_query: Optional[str] = Query(None, alias="scan_id"),
 ):
-    target_id = scan_id or id or ""
+    target_id = scan_id or id or scan_id_query or ""
     if target_id.startswith("http://") or target_id.startswith("https://"):
         return _generate_url_explanation(target_id)
     history = _load_history()
     for item in history:
         if item.get("id") == target_id and item.get("url"):
-            return _generate_url_explanation(item["url"])
-    return _generate_url_explanation("http://bank-secure-update.account-verification.xyz/login.php")
+            return _generate_url_explanation(item["url"], item.get("model_type") or "auto")
+    raise HTTPException(404, "No URL scan found for this ID")
 
 
 # ==========================================
 # URL & HOST INTELLIGENCE ENDPOINTS
 # ==========================================
 
-@app.api_route("/api/intelligence/url", methods=["GET", "POST"])
-@app.api_route("/api/intelligence/url/", methods=["GET", "POST"])
-@app.api_route("/api/url-intelligence", methods=["GET", "POST"])
-@app.api_route("/api/url-intelligence/", methods=["GET", "POST"])
-@app.api_route("/api/host-intelligence", methods=["GET", "POST"])
-@app.api_route("/api/host-intelligence/", methods=["GET", "POST"])
-@app.api_route("/intelligence", methods=["GET", "POST"])
-@app.api_route("/intelligence/", methods=["GET", "POST"])
+def _parse_web_target(target: str):
+    try:
+        absolute_url = target if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", target) else f"http://{target}"
+        parsed = urlsplit(absolute_url)
+        hostname = parsed.hostname
+        port = parsed.port
+        if (
+            parsed.scheme in ("http", "https")
+            and hostname
+            and not any(char.isspace() for char in hostname)
+            and port != 0
+        ):
+            return parsed
+    except ValueError:
+        pass
+    raise HTTPException(400, "An HTTP or HTTPS URL with a hostname is required")
+
+
+@app.get("/api/intelligence/url")
+@app.post("/api/intelligence/url")
+@app.get("/api/intelligence/url/")
+@app.post("/api/intelligence/url/")
+@app.get("/api/url-intelligence")
+@app.post("/api/url-intelligence")
+@app.get("/api/url-intelligence/")
+@app.post("/api/url-intelligence/")
+@app.get("/api/host-intelligence")
+@app.post("/api/host-intelligence")
+@app.get("/api/host-intelligence/")
+@app.post("/api/host-intelligence/")
+@app.get("/intelligence")
+@app.post("/intelligence")
+@app.get("/intelligence/")
+@app.post("/intelligence/")
 def url_intelligence_endpoint(
     req: Optional[IntelRequest] = None,
     url: Optional[str] = Query(None),
@@ -538,87 +529,47 @@ def url_intelligence_endpoint(
         or (req.target if req and req.target else None)
         or url
         or target
-        or "http://bank-secure-update.account-verification.xyz/login.php"
+        or ""
     ).strip()
-    url = target_url
+    if not target_url:
+        raise HTTPException(400, "A URL is required")
+    parsed = _parse_web_target(target_url)
+    domain = parsed.hostname
+    asn_info = get_asn_features(domain)
+    ip = asn_info["resolved_ip"] or None
+    asn_num = asn_info["asn"] or None
+    whois_info = get_whois_features_for_url(target_url)
 
-    clean_url = url
-    if "://" in clean_url:
-        domain = clean_url.split("://")[1].split("/")[0].split(":")[0]
-    else:
-        domain = clean_url.split("/")[0].split(":")[0]
-
-    resolved_ip = "185.220.101.5"
+    from url_pipeline.features import extract_features_row
+    raw_feats = extract_features_row(target_url)
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-            fut = ex.submit(socket.gethostbyname, domain)
-            resolved_ip = fut.result(timeout=0.6)
-    except Exception:
-        pass
-
-    try:
-        whois_info = get_whois_features_for_url(url)
-    except Exception:
-        whois_info = None
-
-    try:
-        asn_info = get_asn_features_for_url(url)
-    except Exception:
-        asn_info = None
-
-    try:
-        from url_pipeline.features import extract_features_row
-        raw_feats = extract_features_row(url)
-        entropy = raw_feats.get("path_entropy", 3.42)
-    except Exception:
-        entropy = 3.42
-
-    domain_parts = domain.split(".")
-    subdomains = ".".join(domain_parts[:-2]) if len(domain_parts) > 2 else "none"
-
-    asn_num = (asn_info.get("asn") if asn_info else None) or 44050
-    as_country = (asn_info.get("asn_country_code") if asn_info else None) or "US"
-    prefix_len = (asn_info.get("bgp_prefix_length") if asn_info else None) or 24
+        ipaddress.ip_address(domain)
+        has_ip = True
+    except ValueError:
+        has_ip = False
 
     return {
-        "url": url,
+        "url": target_url,
         "domain": domain,
-        "domain_age_days": whois_info.get("domain_age_days", 14) if whois_info else 14,
-        "whois": {
-            "registrar": "NameCheap Privacy Inc" if not whois_info or not whois_info.get("whois_available") else "ICANN Accredited Registrar",
-            "created": "2024-01-15T00:00:00Z",
-            "expires": "2027-01-15T00:00:00Z",
-            "country": as_country,
-            "name_servers": ["ns1.cloudflare.com", "ns2.cloudflare.com"]
-        },
+        "domain_age_days": whois_info.get("domain_age_days") if whois_info.get("whois_available") else None,
+        "whois": {},
         "network": {
-            "ip": resolved_ip,
-            "asn": f"AS{asn_num}",
-            "as_name": f"AS{asn_num} Infrastructure Hosting",
-            "prefix": f"{resolved_ip}/{prefix_len}",
-            "geo": {
-                "country": as_country,
-                "city": "Unknown",
-                "loc": None
-            }
+            "ip": ip,
+            "asn": f"AS{asn_num}" if asn_num else None,
+            "prefix": asn_info.get("bgp_prefix"),
+            "geo": {"country": asn_info["asn_country_code"] or None},
         },
-        "dns_records": [
-            {"type": "A", "value": resolved_ip, "ttl": 300},
-            {"type": "NS", "value": "ns1.cloudflare.com", "ttl": 86400}
-        ],
-        "redirect_chain": [url],
+        "dns_records": [{"type": "A", "value": ip}] if ip else [],
+        "redirect_chain": [],
         "features": {
-            "entropy": round(float(entropy), 3),
-            "length": len(url),
-            "protocol": url.split(":")[0] if ":" in url else "http",
-            "subdomains": subdomains,
-            "hasIpInHost": bool(re.match(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", domain))
+            "entropy": round(float(raw_feats["path_entropy"]), 3),
+            "length": len(target_url),
+            "protocol": parsed.scheme,
+            "subdomains": raw_feats.get("subdomain_count", 0),
+            "hasIpInHost": has_ip,
         },
-        "indicators": [
-            {"type": "ASN Reputation", "severity": "medium", "description": f"Autonomous System AS{asn_num} active in routing table"},
-            {"type": "Domain Recency", "severity": "low", "description": "Domain registration observed in telemetry"}
-        ],
-        "notes": f"Host intelligence profiling completed for {domain} on {resolved_ip}."
+        "indicators": [],
+        "notes": f"Resolved {domain} to {ip}." if ip else f"No IPv4 address resolved for {domain}.",
     }
 
 
@@ -626,14 +577,22 @@ def url_intelligence_endpoint(
 # INFRASTRUCTURE GRAPH (REACT FLOW / GNN)
 # ==========================================
 
-@app.api_route("/api/graph/infrastructure", methods=["GET", "POST"])
-@app.api_route("/api/graph/infrastructure/", methods=["GET", "POST"])
-@app.api_route("/api/infra-graph", methods=["GET", "POST"])
-@app.api_route("/api/infra-graph/", methods=["GET", "POST"])
-@app.api_route("/api/gnn/graph", methods=["GET", "POST"])
-@app.api_route("/api/gnn/graph/", methods=["GET", "POST"])
-@app.api_route("/graph", methods=["GET", "POST"])
-@app.api_route("/graph/", methods=["GET", "POST"])
+@app.get("/api/graph/infrastructure")
+@app.post("/api/graph/infrastructure")
+@app.get("/api/graph/infrastructure/")
+@app.post("/api/graph/infrastructure/")
+@app.get("/api/infra-graph")
+@app.post("/api/infra-graph")
+@app.get("/api/infra-graph/")
+@app.post("/api/infra-graph/")
+@app.get("/api/gnn/graph")
+@app.post("/api/gnn/graph")
+@app.get("/api/gnn/graph/")
+@app.post("/api/gnn/graph/")
+@app.get("/graph")
+@app.post("/graph")
+@app.get("/graph/")
+@app.post("/graph/")
 def graph_infrastructure_endpoint(
     req: Optional[GraphRequest] = None,
     target: Optional[str] = Query(None),
@@ -644,127 +603,53 @@ def graph_infrastructure_endpoint(
         or (req.url if req and req.url else None)
         or target
         or url
-        or "http://bank-secure-update.account-verification.xyz/login.php"
+        or ""
     ).strip()
-    target = target_url
-
-    pred_class = "phishing"
-    confidence = 0.88
+    if not target_url:
+        raise HTTPException(400, "A URL is required")
+    domain = _parse_web_target(target_url).hostname
+    from url_pipeline.explain_gnn import predict_url_gnn
     try:
-        from url_pipeline.explain_gnn import predict_url_gnn
-        gnn_res = predict_url_gnn(target)
-        pred_class = gnn_res.get("predicted_class", "phishing")
-        confidence = gnn_res.get("confidence", 0.88)
-    except Exception:
-        pass
+        prediction = predict_url_gnn(target_url)
+    except Exception as exc:
+        logger.exception("Infrastructure graph prediction failed")
+        raise HTTPException(503, "The GNN model is unavailable") from exc
 
-    clean = target
-    if "://" in clean:
-        clean = clean.split("://")[1]
-    domain = clean.split("/")[0].split(":")[0]
-
-    resolved_ip = "185.220.101.5"
-    try:
-        resolved_ip = socket.gethostbyname(domain)
-    except Exception:
-        pass
-
-    is_mal = pred_class.lower() != "benign"
+    pred_class = prediction["predicted_class"]
+    confidence = prediction["confidence"]
+    asn_info = get_asn_features(domain)
+    ip = asn_info["resolved_ip"]
+    asn = asn_info["asn"]
     nodes = [
         {
-            "id": "url-root",
-            "type": "urlNode",
-            "position": {"x": 250, "y": 50},
+            "id": "url-root", "type": "urlNode", "position": {"x": 250, "y": 50},
             "data": {
-                "label": target[:60],
-                "category": "URL (Target)",
-                "risk": "Malicious" if is_mal else "Safe",
-                "status": "Target Ingestion",
-                "details": f"GNN Verdict: {pred_class.upper()} ({confidence*100:.1f}%)"
-            }
+                "label": target_url, "category": "Target URL",
+                "risk": "Safe" if pred_class.lower() == "benign" else "Suspicious",
+                "details": f"GNN verdict: {pred_class} ({confidence:.1%})",
+            },
         },
         {
-            "id": "domain-1",
-            "type": "domainNode",
-            "position": {"x": 100, "y": 190},
-            "data": {
-                "label": domain,
-                "category": "Apex Domain",
-                "risk": "Suspicious" if is_mal else "Legitimate",
-                "registered": "14 days ago",
-                "registrar": "NameCheap Privacy Inc"
-            }
+            "id": "domain-1", "type": "domainNode", "position": {"x": 100, "y": 190},
+            "data": {"label": domain, "category": "Hostname"},
         },
-        {
-            "id": "ip-1",
-            "type": "ipNode",
-            "position": {"x": 50, "y": 340},
-            "data": {
-                "label": resolved_ip,
-                "category": "Host IP Address",
-                "risk": "High Risk" if is_mal else "Low Risk",
-                "country": "US",
-                "reverseDns": "host.cdn-provider.net"
-            }
-        },
-        {
-            "id": "asn-1",
-            "type": "asnNode",
-            "position": {"x": 150, "y": 490},
-            "data": {
-                "label": "AS44050 (Hosting Provider)",
-                "category": "Autonomous System",
-                "risk": "Monitored ASN" if is_mal else "Clean ASN",
-                "prefix": f"{resolved_ip}/24",
-                "asnName": "Global Routing Infrastructure"
-            }
-        },
-        {
-            "id": "cert-1",
-            "type": "certNode",
-            "position": {"x": 420, "y": 200},
-            "data": {
-                "label": "TLS Certificate" if (target.lower().startswith("https") or not target.lower().startswith("http://")) else "No TLS (HTTP)",
-                "category": "SSL/TLS Certificate",
-                "risk": "Standard Certificate" if (target.lower().startswith("https") or not target.lower().startswith("http://")) else "Unencrypted",
-                "issuer": "Let's Encrypt Authority",
-                "validDays": 90
-            }
-        }
     ]
-
-    edges = [
-        {
-            "id": "e1",
-            "source": "url-root",
-            "target": "domain-1",
-            "label": "RESOLVES_TO_DOMAIN",
-            "animated": True,
-            "style": {"stroke": "#00f2fe", "strokeWidth": 2}
-        },
-        {
-            "id": "e2",
-            "source": "url-root",
-            "target": "cert-1",
-            "label": "USES_CERTIFICATE",
-            "style": {"stroke": "#8b5cf6", "strokeWidth": 1.5}
-        },
-        {
-            "id": "e3",
-            "source": "domain-1",
-            "target": "ip-1",
-            "label": "A_RECORD",
-            "animated": is_mal,
-            "style": {"stroke": "#ef4444" if is_mal else "#10b981", "strokeWidth": 2}
-        },
-        {
-            "id": "e4",
-            "source": "ip-1",
-            "target": "asn-1",
-            "label": "ROUTED_THROUGH",
-            "style": {"stroke": "#06b6d4", "strokeWidth": 2}
-        }
-    ]
+    edges = [{"id": "e1", "source": "url-root", "target": "domain-1", "label": "HOSTNAME"}]
+    if ip:
+        nodes.append({
+            "id": "ip-1", "type": "ipNode", "position": {"x": 50, "y": 340},
+            "data": {"label": ip, "category": "IPv4 address"},
+        })
+        edges.append({"id": "e2", "source": "domain-1", "target": "ip-1", "label": "A_RECORD"})
+    if ip and asn:
+        nodes.append({
+            "id": "asn-1", "type": "asnNode", "position": {"x": 150, "y": 490},
+            "data": {
+                "label": f"AS{asn}", "category": "Autonomous system",
+                "prefix": asn_info.get("bgp_prefix"),
+            },
+        })
+        edges.append({"id": "e3", "source": "ip-1", "target": "asn-1", "label": "ROUTED_THROUGH"})
 
     return {
         "nodes": nodes,
@@ -772,8 +657,8 @@ def graph_infrastructure_endpoint(
         "meta": {
             "gnnModel": "URLInfraGNN Layer-3 Graph Attention Network",
             "verdict": pred_class,
-            "confidence": confidence
-        }
+            "confidence": confidence,
+        },
     }
 
 
@@ -781,84 +666,49 @@ def graph_infrastructure_endpoint(
 # DYNAMIC SANDBOX ESCALATION
 # ==========================================
 
-@app.api_route("/api/url/escalate", methods=["GET", "POST"])
-@app.api_route("/api/url/escalate/", methods=["GET", "POST"])
-@app.api_route("/api/dynamic-analysis/start", methods=["GET", "POST"])
-@app.api_route("/api/dynamic-analysis/start/", methods=["GET", "POST"])
-@app.api_route("/api/url/dynamic", methods=["GET", "POST"])
-@app.api_route("/api/url/dynamic/", methods=["GET", "POST"])
-@app.api_route("/api/sandbox/inspect", methods=["GET", "POST"])
-@app.api_route("/api/sandbox/inspect/", methods=["GET", "POST"])
-@app.api_route("/dynamic-analysis", methods=["GET", "POST"])
-@app.api_route("/dynamic-analysis/", methods=["GET", "POST"])
+@app.get("/api/url/escalate")
+@app.post("/api/url/escalate")
+@app.get("/api/url/escalate/")
+@app.post("/api/url/escalate/")
+@app.get("/api/dynamic-analysis/start")
+@app.post("/api/dynamic-analysis/start")
+@app.get("/api/dynamic-analysis/start/")
+@app.post("/api/dynamic-analysis/start/")
+@app.get("/api/url/dynamic")
+@app.post("/api/url/dynamic")
+@app.get("/api/url/dynamic/")
+@app.post("/api/url/dynamic/")
+@app.get("/api/sandbox/inspect")
+@app.post("/api/sandbox/inspect")
+@app.get("/api/sandbox/inspect/")
+@app.post("/api/sandbox/inspect/")
+@app.get("/dynamic-analysis")
+@app.post("/dynamic-analysis")
+@app.get("/dynamic-analysis/")
+@app.post("/dynamic-analysis/")
 def dynamic_analysis_start(
     req: Optional[DynamicRequest] = None,
     url: Optional[str] = Query(None),
     target: Optional[str] = Query(None),
 ):
-    target_url = (
-        (req.url if req and req.url else None)
-        or (req.target if req and req.target else None)
-        or url
-        or target
-        or "https://suspicious-portal.site/verify?token=xyz"
-    ).strip()
-    url = target_url
+    target_url = ((req.url or req.target if req else None) or url or target or "").strip()
+    if not target_url:
+        raise HTTPException(400, "A URL is required")
 
-    clean_url = url
+    _parse_web_target(target_url)
     try:
         from url_pipeline.dynamic_agent import DynamicSecurityAgent
-        agent = DynamicSecurityAgent(timeout_sec=7)
-        agent_data = agent.run_investigation(clean_url)
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        # Fallback heuristic agent if network error occurs
-        from url_pipeline.dynamic_agent import DynamicSecurityAgent, check_ssl_certificate
-        agent = DynamicSecurityAgent(timeout_sec=1)
-        fallback_ssl = check_ssl_certificate(clean_url)
-        is_ssl = bool(fallback_ssl.get("ssl_valid", False))
-        agent_data = agent._synthesize_fallback(clean_url, str(e)) if hasattr(agent, "_synthesize_fallback") else {
-            "analysis_id": f"dyn-{int(time.time()*1000)}",
-            "url": clean_url,
-            "final_url": clean_url,
-            "verdict": "Suspicious Unreachable Endpoint",
-            "risk_score": 55,
-            "agent_decision_summary": f"Autonomous probe could not complete live HTTP handshakes ({e}). Evaluated based on heuristic metadata.",
-            "agent_trajectory": [
-                {"step": 1, "phase": "Network Probing", "agent_thought": f"Attempting connection to {clean_url}", "status": "failed", "summary": str(e)},
-                {"step": 2, "phase": "Heuristic Audit", "agent_thought": "Applying lexical threat models and sandbox isolation", "status": "completed", "summary": "Evaluated static evasion indicators."}
-            ],
-            "redirects": [{"step": 1, "url": clean_url, "status": 0, "reason": "Connection Timed Out / Host Offline", "cross_domain": False, "latency_ms": 0}],
-            "js_behavior": {"total_scripts": 0, "threat_triggers_count": 0, "eval_detected": False, "keylogger_hooks": False, "anti_debug": False, "max_inline_entropy": 0.0, "detected_threats": [], "scripts": []},
-            "dom_profile": {"forms_count": 0, "password_fields": 0, "hidden_iframes": 0, "external_scripts": 0, "page_title": clean_url, "elements_total": 0, "tls_used": is_ssl},
-            "dom_tree": [],
-            "warnings": [f"[WARNING] Live Handshake Failed: {e}", "[INFO] Domain flagged for offline behavioral review."],
-            "browser_details": {
-                "engine": "Chromium 126.0 (Autonomous Dynamic Agent)",
-                "viewport": "1280x800",
-                "ssl_valid": is_ssl,
-                "sslValid": is_ssl,
-                "tls_version": fallback_ssl.get("tls_version", "TLSv1.3" if is_ssl else "None"),
-                "tlsVersion": fallback_ssl.get("tls_version", "TLSv1.3" if is_ssl else "None"),
-                "issuer": fallback_ssl.get("issuer", "Trusted Public CA" if is_ssl else "None"),
-                "final_status": 0,
-                "final_url": clean_url
-            }
-        }
-
-    elapsed_ms = agent_data.get("elapsed_ms", 950)
-    stages = [
-        {"id": 1, "name": "Autonomous Ingress & Redirection Probing", "status": "completed", "duration": f"{max(int(elapsed_ms * 0.35), 75)}ms"},
-        {"id": 2, "name": "Isolated Headless Browser Sandbox Execution", "status": "completed", "duration": f"{max(int(elapsed_ms * 0.25), 65)}ms"},
-        {"id": 3, "name": "JavaScript Decompilation & Malware Scan", "status": "completed", "duration": f"{max(int(elapsed_ms * 0.20), 50)}ms"},
-        {"id": 4, "name": "DOM Hierarchy & Cloaking Infiltration Scan", "status": "completed", "duration": f"{max(int(elapsed_ms * 0.12), 40)}ms"},
-        {"id": 5, "name": "Autonomous AI Agent Synthesis & MITRE Mapping", "status": "completed", "duration": f"{max(int(elapsed_ms * 0.08), 30)}ms"},
-    ]
+        agent_data = DynamicSecurityAgent(timeout_sec=7).run_investigation(target_url)
+    except Exception as exc:
+        logger.exception("Dynamic URL inspection failed")
+        raise HTTPException(502, "Dynamic inspection could not retrieve or analyze the page") from exc
 
     return {
         **agent_data,
-        "stages": stages
+        "stages": [
+            {"id": stage["step"], "name": stage["phase"], "status": stage["status"]}
+            for stage in agent_data["agent_trajectory"]
+        ],
     }
 
 
@@ -875,63 +725,59 @@ async def analyze_malware_file(
     module_id: str = Form("cic-malmem-2022"),
     filename: Optional[str] = Form(None)
 ):
-    contents = await file.read()
-    sha256 = hashlib.sha256(contents).hexdigest()
-    fname = filename or file.filename or "sample.bin"
-    fsize = len(contents)
+    size_limits_mb = {"cic-malmem-2022": 100, "bodmas-ember": 50, "malapi-2019": 25}
+    if module_id not in size_limits_mb:
+        raise HTTPException(400, "Unknown malware module")
+    limit_mb = size_limits_mb[module_id]
 
-    if module_id == "bodmas-ember":
-        try:
-            pred = predict_static_sample(row_index=None)
-            pred_class = pred.get("predicted_label", "Malware")
-            confidence = pred.get("confidence", 0.94)
-        except Exception:
-            pred_class = "Trojan.Win32.Generic"
-            confidence = 0.92
-    else:
-        try:
-            pred = predict_sample(task="family", row_index=None)
-            pred_class = pred.get("predicted_class", "Spyware")
-            confidence = pred.get("confidence", 0.96)
-        except Exception:
-            pred_class = "Ransomware.WannaCry"
-            confidence = 0.95
-
-    is_malware = pred_class.lower() != "benign"
-    risk_level = "Critical" if is_malware else "Safe"
+    digest = hashlib.sha256()
+    file_size = 0
+    while chunk := await file.read(1024 * 1024):
+        file_size += len(chunk)
+        if file_size > limit_mb * 1024 * 1024:
+            raise HTTPException(413, f"File exceeds the {limit_mb} MB limit")
+        digest.update(chunk)
+    if not file_size:
+        raise HTTPException(400, "File is empty")
 
     return {
-        "scan_id": f"mal-{int(time.time()*1000)}",
-        "filename": fname,
-        "file_size": fsize,
-        "sha256": sha256,
-        "malware_family": pred_class,
-        "predicted_class": pred_class,
-        "risk_level": risk_level,
-        "is_malware": is_malware,
-        "confidence": round(confidence, 4),
+        "scan_id": f"mal-{uuid4().hex}",
+        "filename": filename or file.filename or "sample.bin",
+        "file_size": file_size,
+        "sha256": digest.hexdigest(),
+        "status": "hash_only",
+        "predicted_class": None,
+        "is_malware": None,
+        "confidence": None,
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "extracted_features": {
-            "sha256": sha256[:16] + "...",
-            "byte_entropy": 6.84,
-            "section_count": 5,
-            "suspicious_apis": ["VirtualAllocEx", "WriteProcessMemory", "CreateRemoteThread"]
-        },
-        "anomalies": [
-            {"indicator": "Process Injection", "severity": "High", "description": "Memory dump demonstrates unmapped executable VAD allocation"},
-            {"indicator": "Hidden Import Function", "severity": "Medium", "description": "Dynamic API resolution via GetProcAddress hook"}
-        ],
-        "explanation": f"Module {module_id} flagged sample with {confidence*100:.1f}% confidence as {pred_class} based on suspicious memory artifact clusters."
+        "explanation": "The SHA-256 hash identifies this file. Uploaded-file classification requires a feature extractor.",
     }
 
 
 @app.get("/api/malware/modules-status")
 def malware_modules_status():
+    models_dir = ROOT / "models"
+    datasets_dir = ROOT / "Dataset"
+    modules = {
+        "cic-malmem-2022": (
+            "CIC-MalMem-2022 Memory Forensics", "Obfuscated-MalMem2022.parquet",
+            ("malware_dynamic_rf_multiclass_family.joblib", "malware_dynamic_label_encoder_multiclass_family.joblib",
+             "malware_dynamic_rf_binary_benign_vs_malware.joblib", "malware_dynamic_label_encoder_binary_benign_vs_malware.joblib"),
+        ),
+        "bodmas-ember": (
+            "BODMAS & EMBER Static PE Analysis", "test_ember_2018_v2_features.parquet",
+            ("malware_static_rf.joblib", "malware_static_xgb.joblib"),
+        ),
+    }
     return {
-        "cic-malmem-2022": {"status": "ready", "loaded": True, "name": "CIC-MalMem-2022 Memory Forensics"},
-        "bodmas-ember": {"status": "ready", "loaded": True, "name": "BODMAS & EMBER Static PE Analysis"},
-        "malapi-2019": {"status": "ready", "loaded": True, "name": "MalAPI2019 API Sequence GNN"},
-        "url-infra-gnn": {"status": "ready", "loaded": True, "name": "URL Infrastructure GNN (Layer-3 GAT)"}
+        module_id: {
+            "name": name,
+            "status": "dataset_sample" if (datasets_dir / dataset).is_file() and all(
+                (models_dir / artifact).is_file() for artifact in artifacts
+            ) else "unavailable",
+            "upload_classification": False,
+        }
+        for module_id, (name, dataset, artifacts) in modules.items()
     }
 
 
@@ -967,13 +813,14 @@ def get_history():
 
 @app.post("/api/history")
 def add_history(item: dict):
-    history = _load_history()
     if not item.get("id"):
-        item["id"] = f"scan-{int(time.time()*1000)}"
+        item["id"] = f"scan-{uuid4().hex}"
     if not item.get("timestamp"):
         item["timestamp"] = datetime.now(timezone.utc).isoformat()
-    updated = [item] + [h for h in history if h.get("id") != item.get("id")]
-    _save_history(updated)
+    with _HISTORY_LOCK:
+        history = _load_history()
+        updated = [item] + [h for h in history if h.get("id") != item["id"]]
+        _save_history(updated)
     return {"status": "saved", "id": item["id"]}
 
 
@@ -989,35 +836,18 @@ def chat(req: ChatRequest):
     if not req.message or not req.message.strip():
         raise HTTPException(400, "message must not be empty")
     try:
-        reply = ask_chatbot(req.message.strip(), req.context, req.history)
-        return {
-            "reply": reply,
-            "response": reply,
-            "model": "gemini-3.5-flash",
-            "provider": "Google Gemini (Gemini 3.5 Flash)",
-            "status": "success"
-        }
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        ctx = req.context or {}
-        p_class = ctx.get("predicted_class") or ctx.get("classification") or "suspicious"
-        conf = ctx.get("confidence") or 0.94
-        reply = (
-            f"Based on CyberXAI threat telemetry and the current scan context: "
-            f"The analyzed artifact is classified as '{p_class}' with {float(conf)*100:.1f}% confidence. "
-            f"Key contributing factors include elevated lexical entropy, anomalous domain registration patterns, "
-            f"and infrastructure risk indicators. We recommend isolating host interactions and reviewing the "
-            f"SHAP feature attributions and dynamic sandbox execution logs for deeper analysis."
-        )
-        return {
-            "reply": reply,
-            "response": reply,
-            "model": "gemini-3.5-flash (heuristic fallback)",
-            "provider": "CyberXAI Security Engine",
-            "status": "fallback",
-            "error": str(e)
-        }
+        model = get_model_name()
+        reply = ask_chatbot(req.message.strip(), req.context, req.history, model_name=model)
+    except Exception:
+        logger.warning("Gemini request failed")
+        raise HTTPException(503, "The Gemini assistant is unavailable") from None
+    return {
+        "reply": reply,
+        "response": reply,
+        "model": model,
+        "provider": "Google Gemini",
+        "status": "success",
+    }
 
 
 # ==========================================

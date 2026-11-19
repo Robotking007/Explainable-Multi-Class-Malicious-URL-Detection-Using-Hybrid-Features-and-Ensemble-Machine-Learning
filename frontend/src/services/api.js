@@ -36,7 +36,7 @@ apiClient.interceptors.response.use(
     if (error.code === 'ECONNABORTED') {
       errorMessage = 'Request timed out. The backend model analysis took too long to respond.';
     } else if (!error.response) {
-      errorMessage = `Cannot connect to FastAPI backend at ${BASE_URL}. Ensure Uvicorn is running.`;
+      errorMessage = `Cannot connect to FastAPI backend at ${error.config?.baseURL || apiClient.defaults.baseURL}. Ensure Uvicorn is running.`;
       isOffline = true;
     } else if (error.response.status === 404) {
       errorMessage = `Endpoint ${error.config?.url} is not yet implemented or route was not found on backend.`;
@@ -44,7 +44,7 @@ apiClient.interceptors.response.use(
       const detail = error.response.data?.detail;
       errorMessage = Array.isArray(detail)
         ? detail.map((d) => `${d.loc ? d.loc.join('.') + ': ' : ''}${d.msg}`).join('; ')
-        : 'Invalid request data validation error.';
+        : detail || 'Invalid request data validation error.';
     } else if (error.response.status >= 500) {
       errorMessage = error.response.data?.detail || error.response.data?.message || 'Internal Server Error in ML pipeline.';
     } else if (error.response.data?.detail) {
@@ -63,11 +63,11 @@ apiClient.interceptors.response.use(
 
 // Method to verify backend health
 export const checkBackendHealth = async () => {
-  const startTime = performance.now();
   try {
     // Attempt standard FastAPI health endpoints in order: /health, /api/health, /
     const endpoints = ['/health', '/api/health', '/'];
     for (const ep of endpoints) {
+      const startTime = performance.now();
       try {
         const res = await apiClient.get(ep, { timeout: 3500 });
         const latency = Math.round(performance.now() - startTime);
@@ -79,18 +79,8 @@ export const checkBackendHealth = async () => {
           endpointUsed: ep,
           url: apiClient.defaults.baseURL,
         };
-      } catch (err) {
-        if (err.status && err.status < 500) {
-          // If server responded (even 404 or 405), backend is reachable!
-          const latency = Math.round(performance.now() - startTime);
-          return {
-            online: true,
-            status: err.status,
-            latencyMs: latency,
-            endpointUsed: ep,
-            url: apiClient.defaults.baseURL,
-          };
-        }
+      } catch {
+        // Try the next health endpoint.
       }
     }
     return {

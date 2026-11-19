@@ -31,7 +31,10 @@ from dags.tasks.model_registry_sync import sync_to_huggingface
 # Safe Airflow import
 try:
     from airflow import DAG
-    from airflow.operators.python import PythonOperator
+    try:
+        from airflow.providers.standard.operators.python import PythonOperator
+    except ImportError:
+        from airflow.operators.python import PythonOperator
     AIRFLOW_AVAILABLE = True
 except ImportError:
     AIRFLOW_AVAILABLE = False
@@ -55,7 +58,7 @@ if AIRFLOW_AVAILABLE:
         dag_id="cyberxai_url_ml_training_pipeline",
         default_args=default_args,
         description="End-to-end MLOps pipeline for CyberXAI HybridURLNet training, validation, and HF deployment",
-        schedule_interval=None,  # Trigger on-demand or configure e.g. '@weekly'
+        schedule=None,  # Trigger on-demand or configure e.g. '@weekly'
         catchup=False,
         max_active_runs=1,
         tags=["cyberxai", "mlops", "url-detection", "pytorch", "huggingface"],

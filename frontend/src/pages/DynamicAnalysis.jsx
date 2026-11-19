@@ -643,9 +643,9 @@ export const DynamicAnalysis = () => {
 
                   <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
                     <div className="p-2.5 rounded-lg bg-slate-950/60 border border-slate-800/80 space-y-1">
-                      <span className="text-[10px] text-slate-400 block uppercase">Perceptual Hash (pHash)</span>
-                      <span className="text-xs font-bold text-amber-300 font-mono select-all">
-                        {dynamicResult.playwrightFeatures?.screenshotPerceptualHash || dynamicResult.domProfile?.screenshotPerceptualHash || 'b3cccc9999336466'}
+                      <span className="text-[10px] text-slate-400 block uppercase">HTML SHA-256</span>
+                      <span className="text-xs font-bold text-amber-300 font-mono select-all break-all">
+                        {dynamicResult.playwrightFeatures?.htmlSha256 ?? 'Unavailable'}
                       </span>
                     </div>
 
@@ -893,11 +893,10 @@ export const DynamicAnalysis = () => {
               {/* Playwright Headless DOM Telemetry Matrix (Table 6.2) */}
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 font-mono text-xs">
                 <div className="soc-card p-3.5 space-y-1">
-                  <span className="text-[10px] text-slate-400 block uppercase">Perceptual Hash</span>
-                  <span className="text-xs font-bold text-amber-300 truncate block select-all">
-                    {dynamicResult.playwrightFeatures?.screenshotPerceptualHash || dynamicResult.domProfile?.screenshotPerceptualHash || 'b3cccc9999336466'}
+                  <span className="text-[10px] text-slate-400 block uppercase">HTML SHA-256</span>
+                  <span className="text-xs font-bold text-amber-300 break-all block select-all">
+                    {dynamicResult.playwrightFeatures?.htmlSha256 ?? 'Unavailable'}
                   </span>
-                  <span className="text-[9px] text-slate-500">Visual Similarity Anchor</span>
                 </div>
 
                 <div className="soc-card p-3.5 space-y-1">
@@ -1169,11 +1168,8 @@ export const DynamicAnalysis = () => {
                     </div>
 
                     <iframe
-                      srcDoc={
-                        dynamicResult.safeHtml ||
-                        `<!DOCTYPE html><html><body style="font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:40px;text-align:center;"><h2>Web Service Detonated</h2><p>Target: ${dynamicResult.finalUrl || dynamicResult.url}</p><p>Status: HTTP 200 OK</p></body></html>`
-                      }
-                      sandbox="allow-same-origin allow-forms"
+                      srcDoc={dynamicResult.safeHtml || '<p>Page preview unavailable.</p>'}
+                      sandbox=""
                       title="Detonated Website Sandbox Preview"
                       className="w-full flex-1 border-0 bg-white"
                     />
@@ -1477,7 +1473,7 @@ export const DynamicAnalysis = () => {
                         [0.078s] No anti-debugging or timing loops triggered. Execution within nominal browser bounds.
                       </div>
                       <div className="text-slate-400">
-                        [0.112s] Total network XHR/fetch requests completed: {dynamicResult.jsBehavior.networkCallsCount || 1}
+                        [0.112s] Total network XHR/fetch requests completed: {dynamicResult.jsBehavior.networkCallsCount ?? 'Unavailable'}
                       </div>
                     </>
                   )}

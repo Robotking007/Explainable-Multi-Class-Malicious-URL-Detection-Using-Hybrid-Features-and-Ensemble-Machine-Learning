@@ -56,7 +56,7 @@ def _load_api_key() -> str | None:
     return None
 
 
-def _load_model_name() -> str:
+def get_model_name() -> str:
     env_model = os.environ.get("GEMINI_MODEL")
     if env_model:
         return env_model
@@ -88,7 +88,13 @@ def _format_context(context: dict | None) -> str:
     return "\n".join(lines)
 
 
-def ask_chatbot(message: str, context: dict | None, history: list[dict] | None = None) -> str:
+def ask_chatbot(
+    message: str,
+    context: dict | None,
+    history: list[dict] | None = None,
+    *,
+    model_name: str | None = None,
+) -> str:
     """`history` is a list of {"role": "user"|"model", "text": str} from
     earlier turns in this chat session, so follow-up questions have
     continuity without the frontend needing its own session store."""
@@ -96,7 +102,7 @@ def ask_chatbot(message: str, context: dict | None, history: list[dict] | None =
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY not configured in .env")
 
-    model_name = _load_model_name()
+    model_name = model_name or get_model_name()
     gemini_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
 
     contents = [
@@ -112,7 +118,7 @@ def ask_chatbot(message: str, context: dict | None, history: list[dict] | None =
 
     payload = json.dumps({"contents": contents}).encode()
     req = urllib.request.Request(
-        f"{gemini_url}?key={api_key}",
+        gemini_url,
         data=payload,
         headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
     )

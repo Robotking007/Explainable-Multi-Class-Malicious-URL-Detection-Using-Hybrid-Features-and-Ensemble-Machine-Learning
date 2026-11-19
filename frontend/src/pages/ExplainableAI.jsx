@@ -30,7 +30,7 @@ import ErrorBanner from '../components/common/ErrorBanner';
 
 export const ExplainableAI = () => {
   const { activeScan } = useScans();
-  const [scanQuery, setScanQuery] = useState(activeScan?.url || 'http://bank-secure-update.account-verification.xyz/login.php');
+  const [scanQuery, setScanQuery] = useState(activeScan?.url || 'https://example.com');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [explanationData, setExplanationData] = useState(null);
@@ -39,8 +39,10 @@ export const ExplainableAI = () => {
   const fetchExplanation = async (target = scanQuery) => {
     setLoading(true);
     setError(null);
+    setExplanationData(null);
     try {
-      const data = await explainabilityService.explainUrlPrediction(target);
+      const model = target === activeScan?.url ? activeScan.model_type : undefined;
+      const data = await explainabilityService.explainUrlPrediction(target, model);
       setExplanationData(data);
     } catch (err) {
       // Backend explainability endpoint unavailable fallback
@@ -154,10 +156,12 @@ export const ExplainableAI = () => {
             <div className="flex items-center justify-between pb-3 border-b border-slate-800">
               <div>
                 <h3 className="text-sm font-bold font-mono text-slate-100">
-                  SHAP Feature Attribution Weights
+                  Model Attribution
                 </h3>
                 <p className="text-[11px] text-slate-400">
-                  Positive values push verdict toward Malicious (Red); negative toward Benign (Green)
+                  {explanationData.attributionMethod === 'Graph attention weights'
+                    ? 'Weights show how much attention the model assigned to each graph connection.'
+                    : 'Positive SHAP values support the reported class. Negative values oppose it.'}
                 </p>
               </div>
               <BarChart3 className="w-4 h-4 text-cyan-400" />
@@ -166,7 +170,7 @@ export const ExplainableAI = () => {
             <div className="h-72 w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={chartData} layout="vertical" margin={{ top: 10, right: 30, left: 140, bottom: 5 }}>
-                  <XAxis type="number" stroke="#64748b" fontSize={11} domain={[-0.5, 0.5]} />
+                  <XAxis type="number" stroke="#64748b" fontSize={11} domain={['auto', 'auto']} />
                   <YAxis type="category" dataKey="name" stroke="#94a3b8" fontSize={11} width={130} />
                   <Tooltip
                     contentStyle={{
@@ -182,7 +186,7 @@ export const ExplainableAI = () => {
                     {chartData.map((entry, index) => (
                       <Cell
                         key={`cell-${index}`}
-                        fill={entry.impact >= 0 ? '#ef4444' : '#10b981'}
+                        fill={entry.direction === 'attention' ? '#8b5cf6' : entry.impact >= 0 ? '#ef4444' : '#10b981'}
                       />
                     ))}
                   </Bar>
@@ -198,7 +202,7 @@ export const ExplainableAI = () => {
             </h3>
 
             <div className="space-y-3 font-mono text-xs">
-              {explanationData.topFeatures?.map((f, i) => (
+              {explanationData.topFeatures.map((f, i) => (
                 <div
                   key={i}
                   className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3"
@@ -224,6 +228,7 @@ export const ExplainableAI = () => {
           </div>
 
           {/* Technical Details Accordion */}
+          {explanationData.neuralGradients.length > 0 && (
           <div className="soc-card p-5 space-y-3">
             <button
               onClick={() => setShowTechnicalDetails(!showTechnicalDetails)}
@@ -244,6 +249,7 @@ export const ExplainableAI = () => {
               </div>
             )}
           </div>
+          )}
         </div>
       )}
     </div>

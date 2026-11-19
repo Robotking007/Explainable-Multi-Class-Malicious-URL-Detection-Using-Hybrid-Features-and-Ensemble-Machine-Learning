@@ -23,7 +23,6 @@ export const threatService = {
       '/analyze'
     ];
 
-    let lastError = null;
     for (const endpoint of candidateEndpoints) {
       try {
         const response = await apiClient.post(
@@ -38,7 +37,6 @@ export const threatService = {
         }
         // If route not found (404), try next candidate
         if (err.status === 404) {
-          lastError = err;
           continue;
         }
         // If server responded with a real error, propagate it
@@ -103,6 +101,7 @@ function normalizeUrlAnalysisResponse(data, originalUrl) {
     url: data.url || originalUrl,
     timestamp: data.timestamp || new Date().toISOString(),
     classification: classification,
+    modelType: data.model_type || 'auto',
     riskLevel: riskLevel,
     confidence: confidence !== null ? Number(confidence) : null,
     riskScore: data.risk_score || (confidence ? Math.round(confidence * 100) : null),
