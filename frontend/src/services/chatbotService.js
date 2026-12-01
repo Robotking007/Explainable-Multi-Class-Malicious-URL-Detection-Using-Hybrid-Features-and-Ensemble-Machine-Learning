@@ -1,58 +1,14 @@
 import apiClient from './api';
 
 export const chatbotService = {
-  /**
-   * Send question or prompt to the project's AI Security Assistant
-   * @param {string} message - User query
-   * @param {Array} history - Previous messages for context
-   * @param {object} contextData - Current scan or URL context
-   */
-  async sendMessage(message, history = [], contextData = null) {
-    if (!message || !message.trim()) {
-      throw new Error('Message cannot be empty.');
-    }
-
-    const payload = {
-      message: message.trim(),
-      history: history.map(h => ({ role: h.role, content: h.content })),
-      context: contextData || null
-    };
-
-    const candidateEndpoints = [
-      `/api/chat`,
-      `/api/assistant/query`,
-      `/api/chatbot`,
-      `/chat`
-    ];
-
-    for (const endpoint of candidateEndpoints) {
-      try {
-        const response = await apiClient.post(endpoint, payload);
-        const reply =
-          response.data?.response ||
-          response.data?.message ||
-          response.data?.reply ||
-          response.data?.answer;
-
-        if (reply) {
-          return {
-            role: 'assistant',
-            content: reply,
-            timestamp: new Date().toISOString(),
-            model: response.data?.model || 'gemini-3.5-flash',
-            provider: response.data?.provider || 'Google Gemini (Gemini 3.5 Flash)',
-            sources: response.data?.sources || response.data?.references || []
-          };
-        }
-      } catch (err) {
-        if (err.status === 404) continue;
-        throw err;
-      }
-    }
-
-    throw new Error(
-      'The AI Security Assistant endpoint is not currently reachable or implemented on the FastAPI backend. Check that `/api/chat` is exposed.'
-    );
+  async sendMessage(message, history = [], scanId = null, signal) {
+    if (!message.trim()) throw new Error('Enter a question.');
+    const { data } = await apiClient.post('/api/chat', {
+      message: message.trim(), scan_id: scanId,
+      history: history.slice(-10).map(({ role, content }) => ({ role, content })),
+    }, { signal, timeout: 35000 });
+    if (typeof data?.reply !== 'string' || !data.reply.trim()) throw new Error('The assistant did not return a response.');
+    return { content: data.reply, model: data.model, provider: data.provider };
   },
 
   /**

@@ -334,7 +334,7 @@ class DynamicSecurityAgent:
                             "reason": f"HTTP {hop.status_code} Redirection" + (" (Cross-Domain Jump)" if is_cross_domain else ""),
                             "destination": target_loc,
                             "cross_domain": is_cross_domain,
-                            "latency_ms": int(hop.elapsed.total_seconds() * 1000) if hop.elapsed else 80
+                            "latency_ms": int(hop.elapsed.total_seconds() * 1000) if hop.elapsed else None
                         })
 
                 # Record final landing destination
@@ -345,7 +345,7 @@ class DynamicSecurityAgent:
                     "reason": "Final Ingress Landing Point",
                     "destination": None,
                     "cross_domain": False,
-                    "latency_ms": int(resp.elapsed.total_seconds() * 1000) if resp.elapsed else 120
+                    "latency_ms": int(resp.elapsed.total_seconds() * 1000) if resp.elapsed else None
                 })
 
                 agent_log[0]["status"] = "completed"
@@ -602,13 +602,13 @@ class DynamicSecurityAgent:
             "tls_used": is_ssl_valid or final_url.lower().startswith("https://"),
             "ssl_valid": is_ssl_valid,
             "sslValid": is_ssl_valid,
-            "playwright_isolated_engine": "Chromium 126.0 Headless (Playwright Sandboxed Context)" if used_playwright else "Python Requests Fallback Sandbox",
+            "playwright_isolated_engine": "Chromium Headless (Playwright Sandboxed Context)" if used_playwright else "Python Requests Fallback Sandbox",
             "dom_tree": dom_tree,
             "warnings": threat_factors,
             "safe_html": safe_html,
             "html_content": html_content,
             "browser_details": {
-                "engine": "Chromium 126.0 Headless (Playwright Sandboxed Context)" if used_playwright else "Standard Autonomous Dynamic Sandbox",
+                "engine": "Chromium Headless (Playwright Sandboxed Context)" if used_playwright else "Standard Autonomous Dynamic Sandbox",
                 "viewport": "1280x800 Sandbox Isolation",
                 "ssl_valid": is_ssl_valid,
                 "sslValid": is_ssl_valid,

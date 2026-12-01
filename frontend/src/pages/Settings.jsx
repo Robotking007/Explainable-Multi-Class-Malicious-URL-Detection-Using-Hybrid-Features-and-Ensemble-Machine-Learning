@@ -8,14 +8,13 @@ import {
   Database,
   Terminal,
   ExternalLink,
-  Save,
-  Check,
   CloudDownload,
   Search,
   Flame,
   Radio
 } from 'lucide-react';
 import { useBackend } from '../context/BackendContext';
+import { useAuth } from '../context/AuthContext';
 import {
   getHfModelStatus,
   loadAllModelsFromHf,
@@ -23,6 +22,7 @@ import {
   reloadModelMemoryCache,
 } from '../services/modelService';
 import hybridAnalysisService from '../services/hybridAnalysisService';
+import { WorkspaceHeading } from '../components/workspace/WorkspaceUI';
 
 export const Settings = () => {
   const {
@@ -32,13 +32,11 @@ export const Settings = () => {
     lastChecked,
     backendMeta,
     apiUrl,
-    updateApiUrl,
-    refreshStatus,
-    moduleStatus
+    refreshStatus
   } = useBackend();
 
-  const [inputUrl, setInputUrl] = useState(apiUrl);
-  const [saveSuccess, setSaveSuccess] = useState(false);
+  const { user } = useAuth();
+  const canManage = user.role === 'admin';
 
   // Hugging Face Hub State
   const [hfData, setHfData] = useState(null);
@@ -83,16 +81,9 @@ export const Settings = () => {
     }
   }, [isOnline]);
 
-  const handleSaveUrl = (e) => {
-    e.preventDefault();
-    if (!inputUrl.trim()) return;
-    updateApiUrl(inputUrl.trim());
-    setSaveSuccess(true);
-    setTimeout(() => setSaveSuccess(false), 2500);
-  };
-
   // One-Click Pull & Load All Models
   const handleSyncAll = async (forceDownload = false) => {
+    if (!canManage) return;
     setIsSyncingAll(true);
     setSyncFeedback(null);
     try {
@@ -117,6 +108,7 @@ export const Settings = () => {
 
   // Pull Single Model Checkpoint
   const handleSyncSingle = async (filename, forceDownload = false) => {
+    if (!canManage) return;
     setSyncingSingle((prev) => ({ ...prev, [filename]: true }));
     try {
       const res = await loadSpecificModelFromHf(filename, forceDownload);
@@ -140,6 +132,7 @@ export const Settings = () => {
 
   // Warm In-Memory RAM Cache
   const handleWarmCache = async () => {
+    if (!canManage) return;
     setIsWarmingCache(true);
     try {
       const res = await reloadModelMemoryCache();
@@ -194,42 +187,20 @@ export const Settings = () => {
 
   return (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-800">
-        <div>
-          <div className="flex items-center gap-2">
-            <span className="soc-badge-cyan text-xs font-mono">SYSTEM ORCHESTRATION</span>
-            <span className="text-xs text-slate-400 font-mono">• Model Hub & Telemetry</span>
-          </div>
-          <h1 className="text-2xl font-bold text-slate-100 font-mono tracking-tight mt-1">
-            Settings & Model Management Hub
-          </h1>
-          <p className="text-xs text-slate-400 max-w-2xl mt-1">
-            Synchronize, load, and warm up all 31 deep learning, graph neural network, and classical ensemble model checkpoints from Hugging Face Hub directly in the frontend.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            onClick={fetchHfStatus}
-            disabled={hfLoading}
-            className="soc-btn-secondary text-xs px-3.5 py-2 font-mono flex items-center gap-2"
-            title="Refresh Hugging Face Model Status"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${hfLoading ? 'animate-spin' : ''}`} />
-            <span>Check HF Status</span>
+      <WorkspaceHeading label="Account" title="System Settings"
+        description="Review API health and manage Hugging Face model checkpoints and runtime caches."
+        actions={<>
+          <button onClick={fetchHfStatus} disabled={hfLoading} className="soc-btn-secondary">
+            <RefreshCw size={15} className={hfLoading ? 'animate-spin' : ''} />Refresh model status
           </button>
-          <button
-            onClick={refreshStatus}
-            className="soc-btn-secondary text-xs px-3.5 py-2 font-mono flex items-center gap-2"
-          >
-            <Radio className={`w-3.5 h-3.5 ${status === 'checking' ? 'animate-spin' : 'text-cyan-400'}`} />
-            <span>Ping Backend</span>
+          <button onClick={refreshStatus} className="soc-btn-secondary">
+            <Radio size={15} />{status === 'checking' ? 'Checking API…' : 'Check API'}
           </button>
-        </div>
-      </div>
+        </>} />
 
       {/* Sync Feedback Alert */}
+      {!canManage && <p className="workspace-muted">Model downloads and cache controls require an administrator.</p>}
+      {hfError && <div role="alert" className="workspace-error">{hfError}</div>}
       {syncFeedback && (
         <div
           className={`p-4 rounded-xl border font-mono text-xs flex items-start gap-3 transition-all ${
@@ -268,29 +239,12 @@ export const Settings = () => {
         </div>
       )}
 
-      {/* Hugging Face Model Hub Management Hero Card */}
-      <div className="soc-card p-6 space-y-6 relative overflow-hidden border-cyan-500/30 bg-gradient-to-br from-[#0c1324] via-[#090e1a] to-[#070b14]">
-        {/* Decorative corner glow */}
-        <div className="absolute top-0 right-0 w-96 h-96 bg-cyan-500/5 rounded-full blur-3xl pointer-events-none" />
-
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-800/80">
-          <div className="flex items-center gap-3">
-            <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-amber-500/20 to-orange-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400 shadow-[0_0_15px_rgba(245,158,11,0.15)] flex-shrink-0">
-              <span className="text-2xl" role="img" aria-label="Hugging Face">🤗</span>
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h2 className="text-lg font-bold font-mono text-slate-100 flex items-center gap-2">
-                  Hugging Face Model Registry & Sync
-                </h2>
-                <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">
-                  {hfData?.repo_id || 'siddudavant/cyberxai-models'}
-                </span>
-              </div>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Centralized weight storage on Hugging Face Hub with zero-cost local caching and in-memory hot-loading.
-              </p>
-            </div>
+      <section className="soc-card workspace-panel settings-registry space-y-5">
+        <div className="settings-registry-header">
+          <div>
+            <h2>Hugging Face model registry</h2>
+            <p className="workspace-muted">Remote checkpoints and local cache status.</p>
+            <p className="technical settings-repo">{hfData?.repo_id || 'siddudavant/cyberxai-models'}</p>
           </div>
 
           {/* Quick CTA Actions */}
@@ -307,69 +261,68 @@ export const Settings = () => {
 
             <button
               onClick={handleWarmCache}
-              disabled={isWarmingCache || isSyncingAll}
-              className="soc-btn-secondary text-xs px-3 py-2 font-mono flex items-center gap-1.5 text-cyan-400 hover:text-cyan-300"
+              disabled={!canManage || isWarmingCache || isSyncingAll}
+              className="soc-btn-secondary text-xs px-3 py-2 font-mono flex items-center gap-1.5"
               title="Invalidate & warm RAM neural pipelines"
             >
-              <Flame className={`w-3.5 h-3.5 ${isWarmingCache ? 'animate-bounce text-amber-400' : ''}`} />
+              <Flame className={`w-3.5 h-3.5 ${isWarmingCache ? 'text-amber-400' : ''}`} />
               <span>{isWarmingCache ? 'Warming RAM...' : 'Warm RAM Cache'}</span>
             </button>
 
             <button
               onClick={() => handleSyncAll(false)}
-              disabled={isSyncingAll || !isOnline}
-              className="soc-btn-primary text-xs px-4 py-2 font-mono flex items-center gap-2 bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-slate-950 font-bold shadow-[0_0_20px_rgba(6,182,212,0.3)] transition-all"
+              disabled={!canManage || isSyncingAll || !isOnline}
+              className="soc-btn-primary"
             >
               <CloudDownload className={`w-4 h-4 ${isSyncingAll ? 'animate-spin' : ''}`} />
-              <span>{isSyncingAll ? 'Loading Models from HF...' : 'Sync & Load All Models from Hugging Face'}</span>
+              <span>{isSyncingAll ? 'Syncing models…' : 'Sync and load models'}</span>
             </button>
           </div>
         </div>
 
         {/* Real-time KPI Stats Bar */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 font-mono text-xs">
-          <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-1">
+        <div className="settings-metrics grid grid-cols-2 sm:grid-cols-4 text-xs">
+          <div className="p-3 space-y-1">
             <span className="text-[10px] text-slate-400 block uppercase tracking-wider">Total Checkpoints</span>
             <div className="flex items-baseline gap-2">
               <span className="text-xl font-bold text-slate-100">
-                {hfData?.total_remote_models ?? 31}
+                {hfData?.total_remote_models ?? '—'}
               </span>
               <span className="text-[10px] text-cyan-400">Hub Artifacts</span>
             </div>
           </div>
 
-          <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-1">
+          <div className="p-3 space-y-1">
             <span className="text-[10px] text-slate-400 block uppercase tracking-wider">Locally Cached</span>
             <div className="flex items-baseline gap-2">
               <span className="text-xl font-bold text-emerald-400">
-                {hfData?.total_cached_locally ?? 31} / {hfData?.total_remote_models ?? 31}
+                {hfData?.total_cached_locally ?? '—'} / {hfData?.total_remote_models ?? '—'}
               </span>
               <span className="text-[10px] text-emerald-500 font-bold">
                 {hfData?.total_remote_models
                   ? `${Math.round((hfData.total_cached_locally / hfData.total_remote_models) * 100)}%`
-                  : '100%'}
+                  : ''}
               </span>
             </div>
           </div>
 
-          <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-1">
+          <div className="p-3 space-y-1">
             <span className="text-[10px] text-slate-400 block uppercase tracking-wider">Active in Memory (RAM)</span>
             <div className="flex items-baseline gap-2">
               <span className="text-xl font-bold text-cyan-400">
-                {hfData?.total_in_memory ?? 21}
+                {hfData?.total_in_memory ?? '—'}
               </span>
               <span className="flex items-center gap-1 text-[10px] text-cyan-300">
-                <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
                 Hot Loaded
               </span>
             </div>
           </div>
 
-          <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-1">
+          <div className="p-3 space-y-1">
             <span className="text-[10px] text-slate-400 block uppercase tracking-wider">Storage Footprint</span>
             <div className="flex items-baseline gap-2">
               <span className="text-xl font-bold text-violet-400">
-                {hfData?.total_storage_size ?? '1.09 GB'}
+                {hfData?.total_storage_size ?? '—'}
               </span>
               <span className="text-[10px] text-slate-400">Local Disk</span>
             </div>
@@ -396,20 +349,21 @@ export const Settings = () => {
           </div>
 
           {/* Search Input */}
-          <div className="relative min-w-[220px]">
+          <div className="relative w-full min-w-0 sm:w-56">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-500" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search 31 checkpoints..."
+              aria-label="Search checkpoints"
+              placeholder="Search checkpoints…"
               className="w-full bg-[#080d19] border border-slate-800 rounded-lg pl-8 pr-3 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-400 font-mono"
             />
           </div>
         </div>
 
         {/* Models Table / List */}
-        <div className="overflow-x-auto rounded-xl border border-slate-800/80 bg-[#080d19]/80 font-mono text-xs">
+        <div className="overflow-x-auto rounded-xl border border-slate-800/80 bg-[#080d19]/80 font-mono text-xs" tabIndex={0} role="region" aria-label="Model checkpoints">
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-800 bg-slate-900/60 text-slate-400 text-[11px]">
@@ -470,7 +424,7 @@ export const Settings = () => {
                       <td className="py-3 px-4">
                         {m.in_memory ? (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-cyan-500/10 text-cyan-300 border border-cyan-500/30 text-[10px] font-bold">
-                            <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
+
                             ACTIVE
                           </span>
                         ) : (
@@ -481,7 +435,7 @@ export const Settings = () => {
                         <div className="flex items-center justify-end gap-1.5">
                           <button
                             onClick={() => handleSyncSingle(m.filename, true)}
-                            disabled={isSyncingThis || isSyncingAll}
+                            disabled={!canManage || isSyncingThis || isSyncingAll}
                             className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 hover:border-cyan-400/50 text-[10px] font-mono flex items-center gap-1 transition-all"
                             title={`Re-pull ${m.filename} from Hugging Face`}
                           >
@@ -519,7 +473,7 @@ export const Settings = () => {
             </tbody>
           </table>
         </div>
-      </div>
+      </section>
 
       {/* Grid: FastAPI Connection Setup & Live Health */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -541,28 +495,8 @@ export const Settings = () => {
             </span>
           </div>
 
-          <form onSubmit={handleSaveUrl} className="space-y-3 font-mono text-xs">
-            <label className="block text-slate-300 text-xs">Base API URL (Uvicorn Host)</label>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={inputUrl}
-                onChange={(e) => setInputUrl(e.target.value)}
-                placeholder="http://127.0.0.1:8000"
-                className="flex-1 bg-[#080d19] border border-slate-700/80 rounded-xl px-4 py-2.5 text-xs text-slate-100 focus:outline-none focus:border-cyan-400 font-mono"
-              />
-              <button
-                type="submit"
-                className="soc-btn-primary px-4 py-2.5 text-xs font-mono flex items-center gap-1.5"
-              >
-                {saveSuccess ? <Check className="w-4 h-4 text-slate-950" /> : <Save className="w-4 h-4" />}
-                <span>Apply</span>
-              </button>
-            </div>
-            <p className="text-[11px] text-slate-400 font-sans">
-              Environment fallback: <code className="text-cyan-300">VITE_API_BASE_URL</code>. Changes take effect immediately across all service modules.
-            </p>
-          </form>
+          <p className="workspace-muted">Configured API endpoint</p>
+          <p className="technical break-all text-xs">{apiUrl}</p>
 
           {/* Connection Diagnostics */}
           <div className="pt-3 border-t border-slate-800 space-y-2 font-mono text-xs">
@@ -663,36 +597,10 @@ export const Settings = () => {
             </div>
           </div>
 
-          {/* Google Gemini 3.5 Flash */}
-          <div className="p-4 rounded-xl bg-[#080d19] border border-cyan-500/30 space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="font-bold text-cyan-300">Google Gemini 3.5 Flash</span>
-              <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">
-                ACTIVE AI ASSISTANT
-              </span>
-            </div>
-            <p className="text-[11px] text-slate-400 font-sans leading-relaxed">
-              High-throughput SOC security copilot fine-tuned for real-time explainability, threat hunting, and remediation guidance.
-            </p>
-            <div className="space-y-1.5 pt-2 border-t border-slate-800 text-[11px]">
-              <div className="flex justify-between">
-                <span className="text-slate-500">Model Name:</span>
-                <span className="text-cyan-300 font-bold">gemini-3.5-flash</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">Endpoint:</span>
-                <span className="text-slate-400">generativelanguage.googleapis.com/v1beta</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">Grounding Role:</span>
-                <span className="text-slate-200">Senior SOC Incident Response Analyst</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">Status:</span>
-                <span className="text-emerald-400 font-semibold">Configured via .env</span>
-              </div>
-            </div>
-          </div>
+          <section className="p-4 rounded-lg bg-[#080d19] border border-slate-800 space-y-2">
+            <h4 className="font-semibold text-slate-100">Google Gemini</h4>
+            <p className="workspace-muted">Copilot shows the configured model with each successful response. API health does not verify provider connectivity.</p>
+          </section>
         </div>
       </div>
 
@@ -706,7 +614,7 @@ export const Settings = () => {
           </div>
           <div>
             <span className="block text-[10px] text-slate-500">HUGGING FACE MODEL HUB</span>
-            <span className="text-cyan-300">siddudavant/cyberxai-models (31 checkpoints)</span>
+            <span className="text-cyan-300">{hfData?.repo_id || 'siddudavant/cyberxai-models'}</span>
           </div>
           <div>
             <span className="block text-[10px] text-slate-500">TECH STACK</span>

@@ -1,231 +1,119 @@
-import React, { useState, useRef, useEffect } from 'react';
-import {
-  Bot,
-  User,
-  Send,
-  Trash2,
-  Sparkles,
-  AlertCircle
-} from 'lucide-react';
-import chatbotService from '../services/chatbotService';
-import { useBackend } from '../context/BackendContext';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowUpRight, Bot, Copy, Send, ShieldCheck, Trash2 } from 'lucide-react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useScans } from '../context/ScanContext';
+import { Busy, ErrorNotice, WorkspaceHeading } from '../components/workspace/WorkspaceUI';
+import chatbotService from '../services/chatbotService';
+import useRequestScope from '../utils/requestScope';
+import { useResource } from '../services/workspace';
 
-export const SecurityAssistant = () => {
-  const { isOnline, apiUrl } = useBackend();
+const PROMPTS = ['Summarize this investigation', 'Explain the top contributing features', 'What should I verify next?', 'What do ASN and DNS tell me?'];
+
+function Inline({ value }) {
+  return value.split(/(\u0060[^\u0060]+\u0060|\*\*[^*]+\*\*)/g).map((text, index) => {
+    if (text.startsWith('\u0060') && text.endsWith('\u0060')) return <code key={index}>{text.slice(1, -1)}</code>;
+    if (text.startsWith('**') && text.endsWith('**')) return <strong key={index}>{text.slice(2, -2)}</strong>;
+    return <span key={index}>{text}</span>;
+  });
+}
+
+function MessageContent({ value }) {
+  const fence = '\u0060'.repeat(3);
+  return value.split(fence).map((block, index) => {
+    if (index % 2) return <pre key={index}><code>{block.replace(/^[a-z\d_+-]*\r?\n/i, '')}</code></pre>;
+    return block.trim().split(/\r?\n/).filter(Boolean).map((line, lineIndex) => {
+      const heading = line.match(/^#{1,5}\s+(.+)/);
+      if (heading) return <h3 key={index + '-' + lineIndex}><Inline value={heading[1]} /></h3>;
+      const list = line.match(/^\s*(?:[-*]|\d+\.)\s+(.+)/);
+      if (list) return <p className="copilot-bullet" key={index + '-' + lineIndex}><Inline value={list[1]} /></p>;
+      return <p key={index + '-' + lineIndex}><Inline value={line} /></p>;
+    });
+  });
+}
+
+export default function SecurityAssistant() {
+  const requestSignal = useRequestScope();
+  const [params] = useSearchParams();
   const { activeScan } = useScans();
-
-  const [messages, setMessages] = useState([
-    {
-      id: 'init-msg',
-      role: 'assistant',
-      content:
-        'Welcome to the CyberX AI Security Assistant workstation, powered by Google Gemini 3.5 Flash. You can query me on Graph Neural Network URL inference, zero-day malware behavioral patterns (CIC-MalMem-2022, BODMAS, MalAPI2019), or ask for real-time interpretation of SHAP/Gradient attribution scores and dynamic browser sandbox traces.',
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      model: 'gemini-3.5-flash'
-    }
-  ]);
-  const [inputText, setInputText] = useState('');
-  const [loading, setLoading] = useState(false);
+  const { data, loading: loadingEvidence, error: evidenceError, refresh } = useResource('/api/history');
+  const [scan, setScan] = useState(params.get('scan') || activeScan?.id || '');
+  const [messages, setMessages] = useState([]);
+  const [value, setValue] = useState('');
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
-
-  const messagesEndRef = useRef(null);
-
+  const [feedback, setFeedback] = useState('');
+  const windowRef = useRef(null);
+  const selected = data?.find(item => item.id === scan);
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, loading]);
+    const container = windowRef.current;
+    if (container) container.scrollTop = container.scrollHeight;
+  }, [messages, busy]);
 
-  const handleSend = async (textToSend) => {
-    const text = textToSend || inputText;
-    if (!text || !text.trim() || loading) return;
-
+  async function ask(question) {
+    const text = question.trim();
+    if (!text || busy) return;
+    setBusy(true);
     setError(null);
-    const userMsg = {
-      id: `u-${Date.now()}`,
-      role: 'user',
-      content: text.trim(),
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    };
-
-    setMessages((prev) => [...prev, userMsg]);
-    setInputText('');
-    setLoading(true);
-
+    setFeedback('');
+    const item = { id: crypto.randomUUID(), role: 'user', text, timestamp: new Date().toISOString() };
+    setMessages(old => [...old, item]);
+    setValue('');
+    const signal = requestSignal();
     try {
-      const res = await chatbotService.sendMessage(
-        text.trim(),
-        messages,
-        activeScan ? { target: activeScan.url || activeScan.fileName, risk: activeScan.riskLevel } : null
-      );
+      const response = await chatbotService.sendMessage(text, messages.map(({ role, text }) => ({ role, content: text })), scan || null, signal);
+      if (signal.aborted) return;
+      setMessages(old => [...old, { id: crypto.randomUUID(), role: 'assistant', text: response.content,
+        provider: response.provider, model: response.model, timestamp: new Date().toISOString() }]);
+    } catch (failure) {
+      if (signal.aborted) return;
+      setError(failure);
+      setMessages(old => old.filter(message => message.id !== item.id));
+      setValue(current => current || text);
+    } finally { if (!signal.aborted) setBusy(false); }
+  }
 
-      const botMsg = {
-        id: `b-${Date.now()}`,
-        role: 'assistant',
-        content: res.content,
-        model: res.model || 'gemini-3.5-flash',
-        provider: res.provider || 'Google Gemini 3.5 Flash',
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-      };
-      setMessages((prev) => [...prev, botMsg]);
-    } catch (err) {
-      setError(err.message || 'Failed to reach FastAPI assistant endpoint.');
-    } finally {
-      setLoading(false);
-    }
-  };
+  async function copy(text) {
+    try { await navigator.clipboard.writeText(text); setFeedback('Response copied.'); }
+    catch { setFeedback('Clipboard access is unavailable.'); }
+  }
 
-  const handleClear = () => {
-    setMessages([
-      {
-        id: 'reset',
-        role: 'assistant',
-        content: 'Session cleared. Ready for your cybersecurity or model interpretability query.',
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        model: 'gemini-3.5-flash'
-      }
-    ]);
-    setError(null);
-  };
-
-  const suggestedQuestions = chatbotService.getSuggestedQuestions();
-
-  return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-800">
-        <div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="soc-badge-cyan text-xs font-mono">LLM & XAI COPILOT</span>
-            <span className="text-xs text-slate-400 font-mono">• Interactive SOC Assistant</span>
-            <span className="px-2.5 py-0.5 rounded-full bg-cyan-950/80 text-cyan-300 border border-cyan-700/60 font-mono text-[11px] flex items-center gap-1.5 shadow-sm">
-              <Sparkles className="w-3 h-3 text-cyan-400" />
-              <span>Google Gemini 3.5 Flash</span>
-            </span>
-          </div>
-          <h1 className="text-2xl font-bold text-slate-100 font-mono tracking-tight mt-1">
-            AI Security Assistant
-          </h1>
-          <p className="text-xs text-slate-400 max-w-2xl mt-1">
-            Dedicated domain assistant connected to Google Gemini 3.5 Flash for interactive threat explanation, GNN graph analysis, and dynamic sandbox interpretation.
-          </p>
+  return <>
+    <WorkspaceHeading label="Intelligence" title="SOC Analyst Copilot" description="Ask Gemini to interpret model output and suggest defensive investigation steps."
+      actions={<button className="soc-btn-secondary" disabled={busy || !messages.length} onClick={() => { setMessages([]); setError(null); setFeedback(''); }}>
+        <Trash2 size={15} />Clear conversation</button>} />
+    <div className="copilot-layout">
+      <section className="soc-card workspace-panel copilot-chat">
+        <div className="workspace-panel-heading"><h2>Conversation</h2><p>AI-generated interpretation</p></div>
+        <div className="copilot-messages" ref={windowRef} role="log" aria-label="Investigation conversation">
+          {!messages.length && <div className="copilot-start"><span><Bot size={21} /></span><h3>What would you like to investigate?</h3>
+            <div className="copilot-prompts">{PROMPTS.map(question => <button key={question} onClick={() => ask(question)} disabled={busy}>{question}<ArrowUpRight size={14} /></button>)}</div></div>}
+          {messages.map(item => <article className={'copilot-message ' + item.role} key={item.id}>
+            <header><strong>{item.role === 'assistant' ? 'CyberXAI Copilot' : 'You'}</strong><time dateTime={item.timestamp}>{new Date(item.timestamp).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</time>
+              {item.role === 'assistant' && <button className="workspace-icon-button" onClick={() => copy(item.text)} aria-label="Copy response"><Copy size={14} /></button>}</header>
+            {item.role === 'assistant' ? <MessageContent value={item.text} /> : <p>{item.text}</p>}
+            {item.model && <small>{item.provider} · {item.model}</small>}
+          </article>)}
+          {busy && <Busy text="Waiting for Gemini" />}
         </div>
-
-        <button
-          onClick={handleClear}
-          className="soc-btn-secondary text-xs px-3.5 py-2 font-mono flex items-center gap-2"
-        >
-          <Trash2 className="w-3.5 h-3.5" />
-          <span>Clear Dialogue</span>
-        </button>
-      </div>
-
-      {/* Main Chat Interface Container */}
-      <div className="soc-card overflow-hidden h-[620px] flex flex-col">
-        {/* Chat Messages Log */}
-        <div className="flex-1 p-5 overflow-y-auto space-y-4 font-sans text-xs">
-          {messages.map((m) => (
-            <div
-              key={m.id}
-              className={`flex gap-3 ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}
-            >
-              {m.role === 'assistant' && (
-                <div className="w-8 h-8 rounded-lg bg-cyan-500/10 border border-cyan-500/30 text-cyan-400 flex items-center justify-center flex-shrink-0 mt-0.5 shadow-glow-cyan">
-                  <Bot className="w-4 h-4" />
-                </div>
-              )}
-
-              <div
-                className={`max-w-[75%] rounded-2xl px-4 py-3 leading-relaxed ${
-                  m.role === 'user'
-                    ? 'bg-gradient-to-r from-cyan-500 to-blue-600 text-slate-950 font-medium rounded-tr-none'
-                    : 'bg-slate-900/90 border border-slate-800 text-slate-200 rounded-tl-none shadow-md'
-                }`}
-              >
-                <p className="whitespace-pre-wrap">{m.content}</p>
-                <div className="flex items-center justify-between gap-2 mt-2 pt-1 border-t border-slate-800/60 text-[10px] font-mono">
-                  {m.role === 'assistant' ? (
-                    <span className="text-cyan-400/80 flex items-center gap-1">
-                      <Sparkles className="w-2.5 h-2.5" />
-                      {m.model || 'Gemini 3.5 Flash'}
-                    </span>
-                  ) : <span />}
-                  <span className={m.role === 'user' ? 'text-cyan-950/70' : 'text-slate-400'}>
-                    {m.timestamp}
-                  </span>
-                </div>
-              </div>
-
-              {m.role === 'user' && (
-                <div className="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 flex items-center justify-center flex-shrink-0 mt-0.5">
-                  <User className="w-4 h-4" />
-                </div>
-              )}
-            </div>
-          ))}
-
-          {loading && (
-            <div className="flex items-center gap-2.5 text-slate-400 text-xs italic py-3">
-              <Bot className="w-4 h-4 text-cyan-400 animate-spin" />
-              <span className="font-mono">FastAPI Assistant is evaluating prompt context...</span>
-            </div>
-          )}
-
-          {error && (
-            <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-3">
-              <AlertCircle className="w-5 h-5 text-rose-400 flex-shrink-0 mt-0.5" />
-              <div>
-                <span className="font-bold font-mono block">Backend Integration Notice:</span>
-                <span className="leading-relaxed block mt-0.5">{error}</span>
-                <div className="mt-2 text-[11px] text-slate-400 font-mono">
-                  Endpoint: <code className="text-cyan-300">{apiUrl}/api/chat</code>
-                </div>
-              </div>
-            </div>
-          )}
-
-          <div ref={messagesEndRef} />
-        </div>
-
-        {/* Suggested Prompts Shelf */}
-        <div className="px-4 py-2.5 bg-[#080d19] border-t border-slate-800 flex items-center gap-2 overflow-x-auto">
-          <span className="text-[11px] font-mono text-slate-400 flex items-center gap-1 flex-shrink-0">
-            <Sparkles className="w-3 h-3 text-cyan-400" />
-            Quick Prompts:
-          </span>
-          {suggestedQuestions.map((q, idx) => (
-            <button
-              key={idx}
-              onClick={() => handleSend(q)}
-              disabled={loading}
-              className="whitespace-nowrap px-3 py-1 rounded-full bg-slate-800/80 hover:bg-slate-700 text-xs text-cyan-300 border border-cyan-500/20 font-mono transition-colors disabled:opacity-40"
-            >
-              {q}
-            </button>
-          ))}
-        </div>
-
-        {/* Input Bar */}
-        <form onSubmit={(e) => { e.preventDefault(); handleSend(); }} className="p-4 bg-[#090e1c] border-t border-slate-800 flex gap-3">
-          <input
-            type="text"
-            placeholder="Type your cybersecurity or Explainable AI question..."
-            value={inputText}
-            onChange={(e) => setInputText(e.target.value)}
-            disabled={loading}
-            className="flex-1 bg-slate-900 border border-slate-700/80 rounded-xl px-4 py-3 text-xs text-slate-100 placeholder-slate-500 font-sans focus:outline-none focus:border-cyan-400"
-          />
-          <button
-            type="submit"
-            disabled={loading || !inputText.trim()}
-            className="soc-btn-primary px-6 py-3 text-xs font-mono"
-          >
-            <Send className="w-4 h-4" />
-            <span>Send Query</span>
-          </button>
+        <ErrorNotice error={error} />
+        <p className="workspace-muted copilot-feedback" role="status">{feedback}</p>
+        <form className="copilot-form" onSubmit={event => { event.preventDefault(); ask(value); }}>
+          <label className="sr-only" htmlFor="copilot-question">Investigation question</label>
+          <textarea id="copilot-question" className="soc-input" rows={2} required maxLength={3000} placeholder="Ask about the evidence…" value={value} onChange={event => setValue(event.target.value)} />
+          <button className="soc-btn-primary" disabled={busy || !value.trim()}><Send size={16} />Send</button>
         </form>
-      </div>
+      </section>
+      <aside className="workspace-panel copilot-context">
+        <div className="workspace-panel-heading"><h2>Investigation context</h2><ShieldCheck size={17} /></div>
+        <label className="workspace-form">Saved investigation<select className="soc-input" value={scan} disabled={busy || loadingEvidence} onChange={event => { setScan(event.target.value); setMessages([]); setError(null); }}>
+          <option value="">{loadingEvidence ? 'Loading investigations…' : 'General question'}</option>{data?.map(item => <option value={item.id} key={item.id}>{(item.url || item.fileName || item.kind).slice(0, 85)}</option>)}
+        </select></label>
+        {evidenceError && <ErrorNotice error={evidenceError} onRetry={refresh} />}
+        {selected && <><dl className="workspace-detail-grid"><div><dt>Classification</dt><dd>{selected.status === 'hash_only' ? 'Hash only' : selected.classification || 'Unavailable'}</dd></div>
+          <div><dt>Analysis status</dt><dd>{selected.status}</dd></div></dl>
+          <Link className="workspace-inline-link" to={'/scan-history?scan=' + selected.id}>Open evidence record</Link></>}
+        <p className="workspace-copilot-evidence">The selected investigation context is sent to the configured assistant. Dialogue stays in this tab.</p>
+      </aside>
     </div>
-  );
-};
-
-export default SecurityAssistant;
+  </>;
+}

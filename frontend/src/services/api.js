@@ -1,10 +1,11 @@
 import axios from 'axios';
 
-// Get base URL from environment variable or fallback to standard FastAPI local address
-const BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000';
+// Use a same-origin API by default.
+const BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 
 export const apiClient = axios.create({
   baseURL: BASE_URL,
+  withCredentials: true,
   timeout: 25000, // 25s timeout for AI inference & graph analysis
   headers: {
     'Content-Type': 'application/json',
@@ -15,8 +16,7 @@ export const apiClient = axios.create({
 // Request interceptor
 apiClient.interceptors.request.use(
   (config) => {
-    // Inject custom headers or tracking IDs if necessary
-    config.headers['X-Client-Platform'] = 'CyberX-ExplainableAI-Frontend/1.0';
+    config.headers['X-CyberXAI-CSRF'] = '1';
     return config;
   },
   (error) => {
@@ -30,16 +30,20 @@ apiClient.interceptors.response.use(
     return response;
   },
   (error) => {
+    if (axios.isCancel(error)) return Promise.reject(error);
+    if (error.response?.status === 401 && !['/api/account/login', '/api/account/me'].includes(error.config?.url)) {
+      window.dispatchEvent(new Event('workspace:expired'));
+    }
     let errorMessage = 'An unexpected network error occurred.';
     let isOffline = false;
 
     if (error.code === 'ECONNABORTED') {
       errorMessage = 'Request timed out. The backend model analysis took too long to respond.';
     } else if (!error.response) {
-      errorMessage = `Cannot connect to FastAPI backend at ${error.config?.baseURL || apiClient.defaults.baseURL}. Ensure Uvicorn is running.`;
+      errorMessage = 'Cannot connect to the CyberXAI API. Check the workspace backend and try again.';
       isOffline = true;
     } else if (error.response.status === 404) {
-      errorMessage = `Endpoint ${error.config?.url} is not yet implemented or route was not found on backend.`;
+      errorMessage = error.response.data?.detail || 'The requested resource is unavailable.';
     } else if (error.response.status === 422) {
       const detail = error.response.data?.detail;
       errorMessage = Array.isArray(detail)
@@ -51,7 +55,7 @@ apiClient.interceptors.response.use(
       errorMessage = error.response.data.detail;
     }
 
-    const enhancedError = new Error(errorMessage);
+    const enhancedError = new Error(typeof errorMessage === 'string' ? errorMessage : 'The API could not complete the request.');
     enhancedError.status = error.response?.status;
     enhancedError.isOffline = isOffline;
     enhancedError.originalError = error;
@@ -62,14 +66,14 @@ apiClient.interceptors.response.use(
 );
 
 // Method to verify backend health
-export const checkBackendHealth = async () => {
+export const checkBackendHealth = async (signal) => {
   try {
-    // Attempt standard FastAPI health endpoints in order: /health, /api/health, /
-    const endpoints = ['/health', '/api/health', '/'];
+    const endpoints = ['/api/health', '/health'];
     for (const ep of endpoints) {
       const startTime = performance.now();
       try {
-        const res = await apiClient.get(ep, { timeout: 3500 });
+        const res = await apiClient.get(ep, { timeout: 3500, signal });
+        if (res.data?.online !== true || res.data?.status !== 'ok') continue;
         const latency = Math.round(performance.now() - startTime);
         return {
           online: true,
@@ -80,6 +84,7 @@ export const checkBackendHealth = async () => {
           url: apiClient.defaults.baseURL,
         };
       } catch {
+        if (signal?.aborted) return null;
         // Try the next health endpoint.
       }
     }
@@ -99,14 +104,13 @@ export const checkBackendHealth = async () => {
   }
 };
 
-export const setApiBaseUrl = (newUrl) => {
-  if (newUrl) {
-    apiClient.defaults.baseURL = newUrl.replace(/\/+$/, '');
-  }
-};
+export function urlAnalysisTimeout(model) {
+  // The voting model computes exact TreeSHAP over its full Random Forest.
+  return model === 'dl' || model === 'gnn' ? 45000 : 150000;
+}
 
 export const getApiBaseUrl = () => {
-  return apiClient.defaults.baseURL;
+  return apiClient.defaults.baseURL || window.location.origin;
 };
 
 export default apiClient;

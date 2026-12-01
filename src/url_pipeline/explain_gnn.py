@@ -136,43 +136,45 @@ def predict_url_gnn(
 
     # 5. Extract Graph Attention Edge Weights (Layer 2 Attention Map)
     # Layer 2 attention: (4, 4) tensor showing how much node i attends to node j
-    l2_attn = attentions[1].squeeze(0).numpy() if attentions else np.eye(4)
+    l2_attn = attentions[1].squeeze(0).cpu().numpy() if attentions is not None and len(attentions) > 1 else None
+    graph_attributions = []
+    if l2_attn is not None and l2_attn.shape == (4, 4) and np.isfinite(l2_attn).all():
 
-    # Extract attention weights for the primary URL node (Node 0)
-    url_to_self = float(l2_attn[0, 0])
-    url_to_domain = float(l2_attn[0, 1])
+        # Extract attention weights for the primary URL node (Node 0)
+        url_to_self = float(l2_attn[0, 0])
+        url_to_domain = float(l2_attn[0, 1])
 
-    # Domain to IP (Node 1 -> Node 2)
-    domain_to_ip = float(l2_attn[1, 2])
-    # IP to ASN (Node 2 -> Node 3)
-    ip_to_asn = float(l2_attn[2, 3])
+        # Domain to IP (Node 1 -> Node 2)
+        domain_to_ip = float(l2_attn[1, 2])
+        # IP to ASN (Node 2 -> Node 3)
+        ip_to_asn = float(l2_attn[2, 3])
 
-    graph_attributions = [
-        {
-            "node": "URL Lexical & Structural Features",
-            "node_type": "URL",
-            "attention_weight": round(url_to_self, 4),
-            "description": "Intrinsic URL length, digit ratio, phishing keywords, and character distributions",
-        },
-        {
-            "node": "Domain Registration & WHOIS",
-            "node_type": "Domain",
-            "attention_weight": round(url_to_domain, 4),
-            "description": f"Domain entropy, TLD abuse flags, creation age ({whois_info.get('domain_age_days', 'N/A') if whois_info else 'N/A'} days)",
-        },
-        {
-            "node": "Host IP Resolution",
-            "node_type": "IP",
-            "attention_weight": round(domain_to_ip, 4),
-            "description": f"Resolved host IPv4 address ({asn_info.get('resolved_ip', 'Unresolved') if asn_info else 'Unresolved'})",
-        },
-        {
-            "node": "BGP Autonomous System (ASN)",
-            "node_type": "ASN",
-            "attention_weight": round(ip_to_asn, 4),
-            "description": f"Network routing provider (AS{asn_info.get('asn', 'Unknown') if asn_info else 'Unknown'})",
-        },
-    ]
+        graph_attributions = [
+            {
+                "node": "URL Lexical & Structural Features",
+                "node_type": "URL",
+                "attention_weight": round(url_to_self, 4),
+                "description": "URL node self-loop weight. It does not break down individual lexical features.",
+            },
+            {
+                "node": "Domain Registration & WHOIS",
+                "node_type": "Domain",
+                "attention_weight": round(url_to_domain, 4),
+                "description": f"Domain entropy, TLD abuse flags, creation age ({whois_info.get('domain_age_days', 'N/A') if whois_info else 'N/A'} days)",
+            },
+            {
+                "node": "Host IP Resolution",
+                "node_type": "IP",
+                "attention_weight": round(domain_to_ip, 4),
+                "description": f"Resolved host IPv4 address ({asn_info.get('resolved_ip', 'Unresolved') if asn_info else 'Unresolved'})",
+            },
+            {
+                "node": "BGP Autonomous System (ASN)",
+                "node_type": "ASN",
+                "attention_weight": round(ip_to_asn, 4),
+                "description": f"Network routing provider (AS{asn_info.get('asn', 'Unknown') if asn_info else 'Unknown'})",
+            },
+        ]
 
     total_time = round(time.time() - t0, 3)
 

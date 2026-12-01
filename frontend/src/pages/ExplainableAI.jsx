@@ -1,259 +1,150 @@
-import React, { useState, useEffect } from 'react';
-import {
-  BrainCircuit,
-  Search,
-  Cpu,
-  Layers,
-  Sparkles,
-  BarChart3,
-  CheckCircle2,
-  AlertCircle,
-  HelpCircle,
-  Info,
-  ChevronDown,
-  ChevronUp
-} from 'lucide-react';
-import {
-  ResponsiveContainer,
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  Tooltip,
-  ReferenceLine,
-  Cell
-} from 'recharts';
-import explainabilityService from '../services/explainabilityService';
-import { useScans } from '../context/ScanContext';
-import LoadingSpinner from '../components/common/LoadingSpinner';
-import ErrorBanner from '../components/common/ErrorBanner';
+import { useEffect, useMemo, useState } from 'react';
+import { ArrowUpRight, BrainCircuit, Info } from 'lucide-react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { Bar, BarChart, CartesianGrid, Cell, Rectangle, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { Busy, EmptyPanel, ErrorNotice, WorkspaceHeading } from '../components/workspace/WorkspaceUI';
+import api, { urlAnalysisTimeout } from '../services/api';
+import useRequestScope from '../utils/requestScope';
+import { webUrl } from '../utils/webUrl';
 
-export const ExplainableAI = () => {
-  const { activeScan } = useScans();
-  const [scanQuery, setScanQuery] = useState(activeScan?.url || 'https://example.com');
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(null);
-  const [explanationData, setExplanationData] = useState(null);
-  const [showTechnicalDetails, setShowTechnicalDetails] = useState(false);
-
-  const fetchExplanation = async (target = scanQuery) => {
-    setLoading(true);
-    setError(null);
-    setExplanationData(null);
-    try {
-      const model = target === activeScan?.url ? activeScan.model_type : undefined;
-      const data = await explainabilityService.explainUrlPrediction(target, model);
-      setExplanationData(data);
-    } catch (err) {
-      // Backend explainability endpoint unavailable fallback
-      setError(err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    fetchExplanation(scanQuery);
-  }, []);
-
-  // Format chart data with positive (red/pushing towards malicious) vs negative (green/pushing towards benign)
-  const chartData = (explanationData?.topFeatures || []).map((f) => ({
-    name: f.feature.length > 28 ? f.feature.slice(0, 26) + '...' : f.feature,
-    fullFeature: f.feature,
-    impact: f.impact,
-    description: f.description,
-    direction: f.direction
-  }));
-
-  return (
-    <div className="space-y-6">
-      {/* Page Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-800">
-        <div>
-          <div className="flex items-center gap-2">
-            <span className="soc-badge-cyan text-xs font-mono">XAI ENGINE</span>
-            <span className="text-xs text-slate-400 font-mono">• Model Transparency & Attribution</span>
-          </div>
-          <h1 className="text-2xl font-bold text-slate-100 font-mono tracking-tight mt-1">
-            Explainable AI (XAI) Dashboard
-          </h1>
-          <p className="text-xs text-slate-400 max-w-2xl mt-1">
-            Deconstruct black-box deep learning decisions into quantitative SHAP attribution values and neural gradient sensitivities.
-          </p>
-        </div>
-      </div>
-
-      {/* Causation Warning Banner */}
-      <div className="p-4 rounded-xl bg-slate-900/80 border border-violet-500/25 flex items-start gap-3 text-xs text-slate-300">
-        <Info className="w-5 h-5 text-violet-400 flex-shrink-0 mt-0.5" />
-        <div className="space-y-1">
-          <span className="font-semibold text-slate-200 font-mono">Academic XAI Interpretability Disclosure: </span>
-          <span>
-            Feature attributions reflect mathematical contribution weights (Integrated Gradients & TreeSHAP)
-            towards the model's output probability. They do not demonstrate absolute physical causation or replace manual forensic validation.
-          </span>
-        </div>
-      </div>
-
-      {/* Query Bar */}
-      <div className="soc-card p-4 flex flex-col sm:flex-row gap-3">
-        <input
-          type="text"
-          value={scanQuery}
-          onChange={(e) => setScanQuery(e.target.value)}
-          placeholder="Target URL or Scan ID..."
-          className="flex-1 bg-[#080d19] border border-slate-700/80 rounded-xl px-4 py-2.5 text-xs text-slate-100 font-mono focus:outline-none focus:border-cyan-400"
-        />
-        <button
-          onClick={() => fetchExplanation(scanQuery)}
-          disabled={loading}
-          className="soc-btn-primary px-6 py-2.5 text-xs font-mono"
-        >
-          <Cpu className="w-4 h-4" />
-          <span>Compute Attributions</span>
-        </button>
-      </div>
-
-      {loading && (
-        <LoadingSpinner
-          message="Computing Integrated Gradients & Shapley Kernel"
-          subtext="Evaluating baseline interpolations across URL token embeddings and graph adjacency..."
-        />
-      )}
-
-      {error && (
-        <ErrorBanner
-          error={error}
-          title="XAI Computation Notice"
-          onRetry={() => fetchExplanation(scanQuery)}
-        />
-      )}
-
-      {explanationData && !loading && (
-        <div className="space-y-6">
-          {/* Summary Card */}
-          <div className="soc-card p-6 border-l-4 border-l-violet-500 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-800">
-              <div>
-                <span className="text-[10px] font-mono text-slate-400">MODEL ARCHITECTURE</span>
-                <h3 className="text-base font-bold font-mono text-violet-300">{explanationData.modelType}</h3>
-                <span className="text-xs text-slate-400 font-mono">Method: {explanationData.attributionMethod}</span>
-              </div>
-              <div className="text-right font-mono text-xs">
-                <span className="text-slate-400 block text-[10px]">PREDICTED VERDICT</span>
-                <span className="text-rose-400 font-bold text-sm">{explanationData.prediction}</span>
-              </div>
-            </div>
-
-            <p className="text-xs text-slate-300 leading-relaxed font-sans bg-slate-900/60 p-4 rounded-xl border border-slate-800">
-              <span className="font-semibold text-cyan-300 font-mono">Explanation Summary: </span>
-              {explanationData.summary}
-            </p>
-          </div>
-
-          {/* Feature Importance Bar Chart */}
-          <div className="soc-card p-6 space-y-4">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-              <div>
-                <h3 className="text-sm font-bold font-mono text-slate-100">
-                  Model Attribution
-                </h3>
-                <p className="text-[11px] text-slate-400">
-                  {explanationData.attributionMethod === 'Graph attention weights'
-                    ? 'Weights show how much attention the model assigned to each graph connection.'
-                    : 'Positive SHAP values support the reported class. Negative values oppose it.'}
-                </p>
-              </div>
-              <BarChart3 className="w-4 h-4 text-cyan-400" />
-            </div>
-
-            <div className="h-72 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={chartData} layout="vertical" margin={{ top: 10, right: 30, left: 140, bottom: 5 }}>
-                  <XAxis type="number" stroke="#64748b" fontSize={11} domain={['auto', 'auto']} />
-                  <YAxis type="category" dataKey="name" stroke="#94a3b8" fontSize={11} width={130} />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: '#090e1c',
-                      borderColor: '#1e293b',
-                      borderRadius: '8px',
-                      fontSize: '12px'
-                    }}
-                    formatter={(val) => [`Impact: ${val}`, 'Attribution']}
-                  />
-                  <ReferenceLine x={0} stroke="#475569" strokeWidth={1.5} />
-                  <Bar dataKey="impact" radius={[4, 4, 4, 4]}>
-                    {chartData.map((entry, index) => (
-                      <Cell
-                        key={`cell-${index}`}
-                        fill={entry.direction === 'attention' ? '#8b5cf6' : entry.impact >= 0 ? '#ef4444' : '#10b981'}
-                      />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          {/* Detailed Feature Breakdown Table */}
-          <div className="soc-card p-6 space-y-4">
-            <h3 className="text-sm font-bold font-mono text-slate-100">
-              Ranked Feature Descriptions & Reasoning
-            </h3>
-
-            <div className="space-y-3 font-mono text-xs">
-              {explanationData.topFeatures.map((f, i) => (
-                <div
-                  key={i}
-                  className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3"
-                >
-                  <div className="space-y-1">
-                    <span className="font-bold text-slate-200">{f.feature}</span>
-                    <p className="text-[11px] text-slate-400 font-sans">{f.description}</p>
-                  </div>
-                  <div className="flex items-center gap-2 flex-shrink-0">
-                    <span
-                      className={`px-2 py-1 rounded text-xs font-bold ${
-                        f.impact >= 0
-                          ? 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
-                          : 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
-                      }`}
-                    >
-                      {f.impact >= 0 ? `+${f.impact}` : f.impact}
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* Technical Details Accordion */}
-          {explanationData.neuralGradients.length > 0 && (
-          <div className="soc-card p-5 space-y-3">
-            <button
-              onClick={() => setShowTechnicalDetails(!showTechnicalDetails)}
-              className="w-full flex items-center justify-between text-xs font-mono font-bold text-slate-300"
-            >
-              <span>Inspect Neural Gradient Layers & Convergence Norms</span>
-              {showTechnicalDetails ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-            </button>
-
-            {showTechnicalDetails && (
-              <div className="pt-3 border-t border-slate-800 space-y-2 font-mono text-xs">
-                {explanationData.neuralGradients?.map((g, idx) => (
-                  <div key={idx} className="flex justify-between p-2 rounded bg-slate-900 border border-slate-800 text-[11px]">
-                    <span className="text-slate-400">{g.layer}</span>
-                    <span className="text-cyan-400">Mean Grad: {g.meanGradient} | Activation: {g.activationNorm}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
+const METHOD = {
+  attention: 'Graph attention shows how the GNN weights infrastructure nodes or edges. Attention weights describe the model’s representation and cannot establish causal importance.',
+  shap: 'Feature attributions measure how features contribute to the model output relative to its explanation baseline. The chart shows the contributions returned by the model.',
 };
 
-export default ExplainableAI;
+function AttributionBar({ x, y, width, height, fill, opacity, payload }) {
+  return <Rectangle x={x} y={y} width={width} height={height} radius={2} fill={fill}
+    className="attribution-bar" data-negative={payload?.impact < 0} style={{ opacity }} />;
+}
+
+export default function ExplainableAI() {
+  const requestSignal = useRequestScope();
+  const [params] = useSearchParams();
+  const saved = params.get('scan');
+  const [target, setTarget] = useState(params.get('url') || '');
+  const [model, setModel] = useState('auto');
+  const [explanation, setExplanation] = useState(null);
+  const [ordering, setOrdering] = useState('impact');
+  const [selected, setSelected] = useState(null);
+  const [preview, setPreview] = useState(null);
+  const [revealBars, setRevealBars] = useState(true);
+  const [loading, setLoading] = useState(!!saved);
+  const [error, setError] = useState(null);
+  const [id, setId] = useState(saved);
+
+  useEffect(() => {
+    if (!saved) return undefined;
+    const abort = new AbortController();
+    api.get('/api/explainability/' + encodeURIComponent(saved), { signal: abort.signal })
+      .then(({ data }) => { if (abort.signal.aborted) return; setExplanation(data); setId(data.scan_id || saved); setRevealBars(true); })
+      .catch(failure => { if (!abort.signal.aborted) setError(failure); })
+      .finally(() => { if (!abort.signal.aborted) setLoading(false); });
+    return () => abort.abort();
+  }, [saved]);
+
+  async function explain(event) {
+    event.preventDefault();
+    setError(null);
+    setSelected(null);
+    setPreview(null);
+    let url;
+    try { url = webUrl(target); }
+    catch { setError('Enter an HTTP or HTTPS URL.'); return; }
+    const signal = requestSignal();
+    setLoading(true);
+    try {
+      const { data, headers } = await api.post('/api/xai/url', { url, model }, { signal, timeout: urlAnalysisTimeout(model) });
+      if (signal.aborted) return;
+      setExplanation(data);
+      setRevealBars(true);
+      setId(headers['x-investigation-id']);
+    } catch (failure) { if (!signal.aborted) { setError(failure); setExplanation(null); } }
+    finally { if (!signal.aborted) setLoading(false); }
+  }
+
+  const attention = Boolean(explanation?.method?.toLowerCase().includes('attention'));
+  const rows = useMemo(() => (explanation?.top_features || [])
+    .filter(item => Number.isFinite(item.impact))
+    .map(item => ({ ...item, name: item.feature }))
+    .sort((a, b) => ordering === 'name' ? a.name.localeCompare(b.name) : Math.abs(b.impact) - Math.abs(a.impact)), [explanation, ordering]);
+  const probabilities = Object.entries(explanation?.probabilities || {});
+  const activeFeature = preview || selected;
+
+  function toggleFeature(name) {
+    if (name) setSelected(current => current === name ? null : name);
+  }
+
+  return <>
+    <WorkspaceHeading label="Intelligence" title="Explainable AI" description="Inspect the evidence associated with an individual model prediction."
+      actions={<Link className="soc-btn-secondary" to="/research/models">View model evaluations</Link>} />
+    <section className="workspace-panel flagship-panel investigation-toolbar">
+      <form className="flagship-form" onSubmit={explain}>
+        <label>Target URL<input className="soc-input technical" required value={target} maxLength={4096}
+          onChange={event => setTarget(event.target.value)} placeholder="https://example.com" /></label>
+        <label>Inference model<select className="soc-input" value={model} onChange={event => setModel(event.target.value)}>
+          <option value="auto">Automatic</option><option value="dl">HybridURLNet</option><option value="gnn">URLInfraGNN</option><option value="ensemble">Soft-voting ensemble</option></select></label>
+        <button className="soc-btn-primary" disabled={loading}><BrainCircuit size={16} />Explain prediction</button>
+      </form>
+      <ErrorNotice error={error} />
+    </section>
+    <div className="explain-results" aria-busy={loading}>
+    {loading ? <div className="investigation-stage"><Busy text="Loading attribution evidence" /></div> : explanation ? <div className="explain-layout">
+      <section className="workspace-panel explain-chart-panel" aria-label="Attribution evidence">
+        <div className="workspace-panel-heading"><div><h2>{attention ? 'Graph attention weights' : 'Feature contributions'}</h2>
+          <p>{attention ? 'Reported model weights' : 'Signed contributions for the predicted class from the explanation source'}</p></div>
+          <select className="soc-input" aria-label="Sort explanations" value={ordering} onChange={event => { setRevealBars(false); setPreview(null); setOrdering(event.target.value); }}>
+            <option value="impact">By magnitude</option><option value="name">By name</option>
+          </select></div>
+        {rows.length ? <><ul className="attribution-key" aria-label="Chart legend">
+          {attention ? <li><i /> Attention weight</li> : <><li><i /> Positive contribution</li><li><i className="negative" /> Negative contribution</li></>}
+        </ul><div className="workspace-chart attribution-chart" data-reveal={revealBars} onAnimationEnd={event => {
+          if (event.animationName === 'evidence-fill') setRevealBars(false);
+        }} style={{ height: Math.max(220, rows.length * 30 + 34) }} role="img" aria-label={attention ? 'Graph attention weights' : 'Signed attribution values'}>
+          <ResponsiveContainer><BarChart data={rows} layout="vertical" margin={{ left: 0, right: 16, bottom: 5 }}>
+            <CartesianGrid stroke="var(--workspace-border-soft)" horizontal={false} /><XAxis type="number" tick={{ fill: 'var(--workspace-muted)', fontSize: 11 }} tickLine={false} tickCount={5} />
+            <YAxis type="category" dataKey="name" width={128} tickLine={false} tick={({ x, y, payload }) => {
+              const name = payload.value;
+              return <text x={x} y={y} textAnchor="end" dominantBaseline="middle" fill="var(--workspace-text)" fontSize={11}>
+                <title>{name}</title>{name.length > 18 ? name.slice(0, 16) + '…' : name}
+              </text>;
+            }} />
+            <Tooltip cursor={{ fill: 'var(--workspace-border-soft)', opacity: .48 }} contentStyle={{ background: 'var(--workspace-elevated)', borderColor: 'var(--workspace-border)' }}
+              labelStyle={{ color: 'var(--workspace-text)' }} itemStyle={{ color: 'var(--workspace-muted)' }} formatter={value => [Number(value).toFixed(5), attention ? 'Attention' : 'Contribution']} />
+            <ReferenceLine x={0} stroke="#8298c1" />
+            <Bar isAnimationActive={false} shape={AttributionBar} dataKey="impact" maxBarSize={13}
+              onMouseEnter={item => setPreview(item.payload.name)} onMouseLeave={() => setPreview(null)}
+              onClick={item => toggleFeature(item.payload.name)}>
+              {rows.map(item => <Cell key={item.name} fill={!attention && item.impact < 0 ? 'var(--attribution-negative)' : 'var(--attribution-positive)'}
+                opacity={!activeFeature || activeFeature === item.name ? 1 : 0.5} />)}
+            </Bar>
+          </BarChart></ResponsiveContainer>
+        </div><div className="workspace-evidence">{rows.map(item =>
+          <details key={item.name} open={selected === item.name} data-preview={preview === item.name}>
+            <summary onPointerEnter={event => { if (event.pointerType === 'mouse') setPreview(item.name); }} onPointerLeave={() => setPreview(null)}
+              onFocus={event => { if (event.currentTarget.matches(':focus-visible')) setPreview(item.name); }} onBlur={() => setPreview(null)}
+              onClick={event => { event.preventDefault(); toggleFeature(item.name); }}>
+              {item.name} <strong className="technical">{item.impact.toFixed(5)}</strong>
+            </summary>
+            <p className="workspace-muted">{item.description}</p>
+          </details>)}</div></> :
+          <p className="workspace-muted">No quantitative attribution was returned for this prediction.</p>}
+      </section>
+      <aside className="explain-context" aria-label="Prediction context">
+        <section className="workspace-panel"><div className="workspace-panel-heading"><div><h2>Prediction context</h2><p>{explanation.summary}</p></div><BrainCircuit size={19} /></div>
+          {explanation.target_url && <p className="workspace-muted technical">{explanation.target_url}</p>}
+          <dl className="workspace-detail-grid"><div><dt>Prediction model</dt><dd>{explanation.model_name || explanation.model_type}</dd></div>
+            <div><dt>Method</dt><dd>{explanation.method || 'Unavailable'}</dd></div>
+            {explanation.explanation_source && <div><dt>Explanation source</dt><dd>{explanation.explanation_source}</dd></div>}<div><dt>Prediction</dt><dd>{explanation.prediction || 'Unavailable'}</dd></div>
+            {explanation.base_value != null && <div><dt>Explanation baseline</dt><dd>{Number(explanation.base_value).toFixed(4)}</dd></div>}</dl>
+          {id && <Link className="workspace-inline-link" to={'/scan-history?scan=' + encodeURIComponent(id)}>Open investigation and reports <ArrowUpRight size={15} /></Link>}
+        </section>
+        <section className="workspace-panel"><div className="workspace-panel-heading"><div><h2>How to read this evidence</h2><p>Local explanation for the selected prediction</p></div><Info size={18} /></div>
+          <p className="workspace-muted">{attention ? METHOD.attention : METHOD.shap}</p>
+          {!!probabilities.length && <div className="probability-list">{probabilities.map(([label, value]) => <div key={label}>
+            <span>{label}</span><meter min="0" max="1" value={value} aria-label={label + ' probability'} /><strong>{(value * 100).toFixed(1)}%</strong></div>)}</div>}
+        </section>
+      </aside>
+    </div> : <div className="investigation-stage"><EmptyPanel icon={BrainCircuit} title="Awaiting attribution evidence" text="Submit a URL or reopen a saved investigation to inspect its explanation." /></div>}
+    </div>
+  </>;
+}

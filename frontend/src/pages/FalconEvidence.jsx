@@ -1,25 +1,9 @@
-import React, { useState, useEffect } from 'react';
-import {
-  Binary,
-  UploadCloud,
-  FileCode,
-  Shield,
-  AlertTriangle,
-  Cpu,
-  Info,
-  ExternalLink,
-  Search,
-  RefreshCw,
-  Radio,
-  ArrowRight
-} from 'lucide-react';
-import malwareService, { MALWARE_MODULES } from '../services/malwareService';
+import { useEffect, useState } from 'react';
+import { AlertTriangle, ExternalLink, Radio, RefreshCw, Search, Shield } from 'lucide-react';
+import { useSearchParams } from 'react-router-dom';
 import hybridAnalysisService from '../services/hybridAnalysisService';
 import { useBackend } from '../context/BackendContext';
-import { useScans } from '../context/ScanContext';
-import StatusBadge from '../components/common/StatusBadge';
 import LoadingSpinner from '../components/common/LoadingSpinner';
-import ErrorBanner from '../components/common/ErrorBanner';
 
 const SAMPLE_HASHES = [
   { name: 'Emotet Banking Trojan', hash: '87b50340b0d0b355eab572a484279fd09a9941b8f2129443fa994567b5b28ada' },
@@ -27,34 +11,27 @@ const SAMPLE_HASHES = [
   { name: 'WannaCry Ransomware Drop', hash: 'ed01ebfbc9eb5bbea545af4d01bf5f1071661840480439c6e5babe8e080e41aa' }
 ];
 
-export const MalwareAnalysis = () => {
+function falconReportUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password && ['www.hybrid-analysis.com', 'hybrid-analysis.com'].includes(url.hostname) ? url.href : null;
+  } catch { return null; }
+}
+
+export default function FalconEvidence({ onResult }) {
   const { isOnline } = useBackend();
-  const { addScan } = useScans();
-
-  // Mode: 'local' (In-house ML/GNN models) or 'hybrid' (CrowdStrike Falcon Sandbox)
-  const [workbenchMode, setWorkbenchMode] = useState('local');
-
-  // Local Neural Classifier State
-  const [activeModuleId, setActiveModuleId] = useState(MALWARE_MODULES[0].id);
-  const [selectedFile, setSelectedFile] = useState(null);
-  const [dragActive, setDragActive] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(null);
-  const [analysisResult, setAnalysisResult] = useState(null);
-
+  const [params] = useSearchParams();
   // Hybrid Analysis State
   const [haStatus, setHaStatus] = useState(null);
   const [haFeed, setHaFeed] = useState([]);
   const [haLoading, setHaLoading] = useState(false);
   const [haError, setHaError] = useState(null);
-  const [hashInput, setHashInput] = useState('');
+  const [hashInput, setHashInput] = useState(() => params.get('hash') || '');
   const [hashLookupResult, setHashLookupResult] = useState(null);
   const [hashLoading, setHashLoading] = useState(false);
   const [hashError, setHashError] = useState(null);
   const [feedSearch, setFeedSearch] = useState('');
   const [feedFilter, setFeedFilter] = useState('ALL');
-
-  const currentModule = MALWARE_MODULES.find((m) => m.id === activeModuleId);
 
   // Fetch Hybrid Analysis status & initial feed when switching modes
   const fetchHybridAnalysisData = async () => {
@@ -67,6 +44,7 @@ export const MalwareAnalysis = () => {
       ]);
       setHaStatus(statusRes);
       setHaFeed(feedRes.data || []);
+      if (feedRes.status === 'error') setHaError(feedRes.message || 'The provider feed is unavailable.');
     } catch (err) {
       console.error('Failed to fetch Hybrid Analysis intelligence:', err);
       setHaError(err.message || 'Unable to connect to Hybrid Analysis API service.');
@@ -76,14 +54,14 @@ export const MalwareAnalysis = () => {
   };
 
   useEffect(() => {
-    if (workbenchMode === 'hybrid' && !haStatus && isOnline) {
+    if (isOnline) {
       fetchHybridAnalysisData();
     }
-  }, [workbenchMode, isOnline]);
+  }, [isOnline]);
 
   const handleLookupHash = async (targetHash) => {
     const query = (targetHash || hashInput).trim();
-    if (!query) return;
+    if (!/^[a-f0-9]{64}$/i.test(query)) { setHashError('Enter a 64-character SHA-256 identifier.'); return; }
 
     setHashLoading(true);
     setHashError(null);
@@ -91,58 +69,16 @@ export const MalwareAnalysis = () => {
     setHashInput(query);
 
     try {
-      const res = await hybridAnalysisService.lookupHash(query);
+      const res = await hybridAnalysisService.lookupHash(query, params.get('hash')?.toLowerCase() === query.toLowerCase() ? params.get('scan') : undefined);
       if (res.status === 'error') {
         throw new Error(res.message || 'No matching hash records located in sandbox.');
       }
       setHashLookupResult(res);
+      onResult?.();
     } catch (err) {
       setHashError(err.message || `No Falcon Sandbox records found for hash: ${query}`);
     } finally {
       setHashLoading(false);
-    }
-  };
-
-  const handleFile = (file) => {
-    if (!file) return;
-    if (file.size > currentModule.maxSizeMb * 1024 * 1024) {
-      setError(`File size exceeds limit of ${currentModule.maxSizeMb} MB for this engine.`);
-      return;
-    }
-    setSelectedFile(file);
-    setError(null);
-    setAnalysisResult(null);
-  };
-
-  const handleRunAnalysis = async () => {
-    if (!selectedFile) {
-      setError('Please select a memory dump, PE executable, or API trace file.');
-      return;
-    }
-
-    setLoading(true);
-    setError(null);
-    setAnalysisResult(null);
-
-    try {
-      const result = await malwareService.analyzeMalwareFile(selectedFile, activeModuleId);
-      setAnalysisResult(result);
-      if (!result.hashOnly) {
-        addScan({
-          id: result.id,
-          type: 'MALWARE',
-          fileName: result.fileName,
-          moduleName: result.module?.name,
-          classification: result.predictedFamily,
-          riskLevel: result.riskLevel,
-          confidence: result.confidence,
-          timestamp: result.timestamp
-        });
-      }
-    } catch (err) {
-      setError(err);
-    } finally {
-      setLoading(false);
     }
   };
 
@@ -157,243 +93,11 @@ export const MalwareAnalysis = () => {
     if (!matchesSearch) return false;
     if (feedFilter === 'MALICIOUS') return item.threat_score >= 70;
     if (feedFilter === 'SUSPICIOUS') return item.threat_score >= 30 && item.threat_score < 70;
-    if (feedFilter === 'CLEAN') return item.threat_score < 30;
+    if (feedFilter === 'CLEAN') return Number.isFinite(item.threat_score) && item.threat_score < 30;
     return true;
   });
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-800">
-        <div>
-          <div className="flex items-center gap-2">
-            <span className="soc-badge-cyan text-xs font-mono">BINARY INTELLIGENCE</span>
-            <span className="text-xs text-slate-400 font-mono">• Multi-Engine & Threat Intel Sandbox</span>
-          </div>
-          <h1 className="text-2xl font-bold text-slate-100 font-mono tracking-tight mt-1">
-            Zero-Day Malware Analysis Workbench
-          </h1>
-          <p className="text-xs text-slate-400 max-w-2xl mt-1">
-            Calculate a file hash or look up existing reports in CrowdStrike Falcon Sandbox.
-          </p>
-        </div>
-
-        {/* Workbench Mode Tabs */}
-        <div className="flex items-center gap-1.5 p-1 bg-slate-900 border border-slate-800 rounded-xl">
-          <button
-            onClick={() => setWorkbenchMode('local')}
-            className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-mono transition-all ${
-              workbenchMode === 'local'
-                ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-bold shadow-sm'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Cpu className="w-3.5 h-3.5" />
-            <span>File Hash</span>
-          </button>
-          <button
-            onClick={() => setWorkbenchMode('hybrid')}
-            className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-mono transition-all ${
-              workbenchMode === 'hybrid'
-                ? 'bg-violet-500/20 text-violet-300 border border-violet-500/40 font-bold shadow-sm'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Shield className="w-3.5 h-3.5 text-violet-400" />
-            <span>CrowdStrike Falcon Sandbox</span>
-          </button>
-        </div>
-      </div>
-
-      {/* ========================================================= */}
-      {/* LOCAL NEURAL CLASSIFIER VIEW */}
-      {/* ========================================================= */}
-      {workbenchMode === 'local' && (
-        <>
-          {/* Safety Notice */}
-          <div className="p-4 rounded-xl bg-slate-900/80 border border-violet-500/20 text-xs text-slate-300 flex items-start gap-3">
-            <Info className="w-5 h-5 text-violet-400 flex-shrink-0 mt-0.5" />
-            <div>
-              <span className="font-semibold text-slate-200 font-mono">Sandbox Containment Guarantee: </span>
-              <span>
-                Malware binaries are handled strictly as inert binary byte streams and inspected via headless neural feature extraction. No code is executed on the local client machine.
-              </span>
-            </div>
-          </div>
-
-          {/* Module Selection Cards */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {MALWARE_MODULES.map((mod) => (
-              <div
-                key={mod.id}
-                onClick={() => {
-                  setActiveModuleId(mod.id);
-                  setSelectedFile(null);
-                  setAnalysisResult(null);
-                }}
-                className={`cursor-pointer p-5 rounded-xl border transition-all ${
-                  activeModuleId === mod.id
-                    ? 'bg-violet-950/30 border-violet-500 shadow-glow-violet'
-                    : 'bg-slate-900/80 border-slate-800 hover:border-slate-700'
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-slate-100 font-mono">{mod.shortName}</span>
-                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-cyan-300 border border-slate-700">
-                    {mod.dataset}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-400 mt-2 leading-relaxed">{mod.description}</p>
-                <div className="mt-4 pt-3 border-t border-slate-800 flex items-center justify-between text-[11px] font-mono text-slate-400">
-                  <span>Extensions: {mod.acceptedExtensions.join(', ')}</span>
-                  <span>Max: {mod.maxSizeMb}MB</span>
-                </div>
-              </div>
-            ))}
-          </div>
-
-          {/* Upload Box */}
-          <div className="soc-card p-6 space-y-4">
-            <div
-              onDragEnter={(e) => { e.preventDefault(); setDragActive(true); }}
-              onDragLeave={(e) => { e.preventDefault(); setDragActive(false); }}
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDragActive(false);
-                if (e.dataTransfer.files?.[0]) handleFile(e.dataTransfer.files[0]);
-              }}
-              className={`border-2 border-dashed rounded-2xl p-10 text-center transition-all ${
-                dragActive ? 'border-cyan-400 bg-cyan-500/10' : 'border-slate-800 bg-[#080d19] hover:border-slate-700'
-              }`}
-            >
-              <UploadCloud className="w-12 h-12 text-cyan-400 mx-auto mb-3" />
-              <h3 className="text-sm font-semibold text-slate-200">
-                Calculate a file hash
-              </h3>
-              <p className="text-xs text-slate-500 mt-1">
-                Select a file to compute its SHA-256 hash for a Falcon Sandbox lookup.
-              </p>
-
-              <input
-                type="file"
-                id="standalone-malware-file"
-                className="hidden"
-                onChange={(e) => e.target.files?.[0] && handleFile(e.target.files[0])}
-              />
-              <div className="mt-4">
-                <label
-                  htmlFor="standalone-malware-file"
-                  className="soc-btn-secondary text-xs px-4 py-2 cursor-pointer inline-flex items-center gap-2"
-                >
-                  <FileCode className="w-4 h-4 text-cyan-400" />
-                  <span>Select Binary File</span>
-                </label>
-              </div>
-
-              {selectedFile && (
-                <div className="mt-4 p-3 rounded-lg bg-slate-900 border border-slate-800 inline-flex items-center gap-3 text-xs font-mono text-slate-300">
-                  <FileCode className="w-4 h-4 text-cyan-400" />
-                  <span>{selectedFile.name}</span>
-                  <span className="text-slate-500">({(selectedFile.size / 1024).toFixed(1)} KB)</span>
-                  <button
-                    onClick={() => setSelectedFile(null)}
-                    className="text-slate-500 hover:text-rose-400 ml-2"
-                  >
-                    Clear
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {selectedFile && (
-              <div className="flex justify-end">
-                <button
-                  onClick={handleRunAnalysis}
-                  disabled={loading}
-                  className="soc-btn-primary px-6 py-2.5 text-xs font-mono"
-                >
-                  <Binary className="w-4 h-4" />
-                  <span>Calculate SHA-256</span>
-                </button>
-              </div>
-            )}
-          </div>
-
-          {loading && (
-            <LoadingSpinner
-              message="Calculating SHA-256"
-            />
-          )}
-
-          {error && (
-            <ErrorBanner
-              error={error}
-              title="Analysis Pipeline Error"
-              onRetry={handleRunAnalysis}
-            />
-          )}
-
-          {analysisResult && !loading && (
-            <div className="soc-card p-6 border-l-4 border-l-violet-500 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-800">
-                <div>
-                  <span className="text-[10px] font-mono text-slate-400">FILE</span>
-                  <h3 className="text-base font-bold font-mono text-violet-300">{analysisResult.fileName}</h3>
-                  <span className="text-xs text-slate-400 font-mono">Engine: {analysisResult.module?.name}</span>
-                </div>
-                <div className="flex items-center gap-3">
-                  <button
-                    onClick={() => {
-                      setWorkbenchMode('hybrid');
-                      handleLookupHash(analysisResult.sha256);
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-violet-500/10 border border-violet-500/30 text-violet-300 hover:bg-violet-500/20 text-xs font-mono flex items-center gap-1.5 transition-all"
-                  >
-                    <Shield className="w-3.5 h-3.5 text-violet-400" />
-                    <span>Lookup in Falcon Sandbox</span>
-                    <ArrowRight className="w-3 h-3 ml-0.5" />
-                  </button>
-                  {!analysisResult.hashOnly && <StatusBadge status={analysisResult.riskLevel} size="lg" />}
-                </div>
-              </div>
-
-              {analysisResult.hashOnly ? (
-                <div className="space-y-2 text-sm text-slate-300">
-                  <p>{
-                    analysisResult.explainability
-                  }</p>
-                  <p className="font-mono break-all">SHA-256 { analysisResult.sha256 }</p>
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 font-mono text-xs">
-                  <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
-                    <span className="text-slate-400 uppercase text-[10px] block">Predicted Family</span>
-                    <span className="text-base font-bold text-slate-100 block mt-1">{analysisResult.predictedFamily}</span>
-                  </div>
-                  <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
-                    <span className="text-slate-400 uppercase text-[10px] block">Confidence</span>
-                    <span className="text-base font-bold text-cyan-400 block mt-1">
-                      {analysisResult.confidence !== null
-                        ? `${(analysisResult.confidence * (analysisResult.confidence <= 1 ? 100 : 1)).toFixed(1)}%`
-                        : 'N/A'}
-                    </span>
-                  </div>
-                  <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
-                    <span className="text-slate-400 uppercase text-[10px] block">SHA-256 Hash</span>
-                    <span className="text-xs text-slate-300 block mt-1 truncate">{analysisResult.sha256}</span>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-        </>
-      )}
-
-      {/* ========================================================= */}
-      {/* HYBRID ANALYSIS / CROWDSTRIKE FALCON SANDBOX VIEW */}
-      {/* ========================================================= */}
-      {workbenchMode === 'hybrid' && (
         <div className="space-y-6">
           {/* Connection Status Banner */}
           <div className="p-5 rounded-2xl bg-[#090d19] border border-violet-500/30 shadow-lg">
@@ -406,12 +110,12 @@ export const MalwareAnalysis = () => {
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-bold font-mono text-slate-100">CrowdStrike Falcon Sandbox</span>
                     <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
-                      LIVE API v2.38.0
+                      {haStatus?.authenticated ? 'Connected' : 'Connection unavailable'}
                     </span>
                   </div>
                   <p className="text-xs text-slate-400 mt-0.5 font-mono">
                     {haStatus?.authenticated
-                      ? <>Authenticated as <span className="text-cyan-300 font-semibold">{haStatus?.user?.name || 'Verified Analyst'}</span>{haStatus?.user?.email ? ` (${haStatus.user.email})` : ''} • Auth Level: {haStatus?.auth_level_name || 'standard'}</>
+                      ? 'The configured provider account is connected.'
                       : 'Configure HYBRID_ANALYSIS_API_KEY in .env to enable live Falcon Sandbox telemetry'}
                   </p>
                 </div>
@@ -446,7 +150,7 @@ export const MalwareAnalysis = () => {
               </div>
               <div className="p-2.5 rounded-lg bg-slate-900/60 border border-slate-800">
                 <span className="text-[10px] text-slate-500 block">API KEY</span>
-                <span className="text-cyan-300 block mt-0.5 font-bold">{haStatus?.api_key_masked || 'Not Configured'}</span>
+                <span className="text-cyan-300 block mt-0.5 font-bold">{haStatus?.api_key_masked || (haStatus?.authenticated ? 'Configured' : 'Unavailable')}</span>
               </div>
               <div className="p-2.5 rounded-lg bg-slate-900/60 border border-slate-800">
                 <span className="text-[10px] text-slate-500 block">SANDBOX INSTANCE</span>
@@ -473,14 +177,16 @@ export const MalwareAnalysis = () => {
               <span className="text-[11px] font-mono text-slate-400">Multi-Engine Scan</span>
             </div>
 
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <input
                 type="text"
                 value={hashInput}
                 onChange={(e) => setHashInput(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && handleLookupHash()}
-                placeholder="Enter SHA-256 binary or sample hash (64 characters)..."
-                className="flex-1 bg-[#080d19] border border-slate-700/80 rounded-xl px-4 py-2.5 text-xs text-slate-100 focus:outline-none focus:border-cyan-400 font-mono"
+                aria-label="SHA-256 identifier"
+                maxLength={64}
+                placeholder="64-character SHA-256"
+                className="flex-1 min-w-0 bg-[#080d19] border border-slate-700/80 rounded-xl px-4 py-2.5 text-xs text-slate-100 focus:outline-none focus:border-cyan-400 font-mono"
               />
               <button
                 onClick={() => handleLookupHash()}
@@ -492,7 +198,7 @@ export const MalwareAnalysis = () => {
                 ) : (
                   <Search className="w-3.5 h-3.5" />
                 )}
-                <span>Lookup</span>
+                <span>Look up hash</span>
               </button>
             </div>
 
@@ -525,7 +231,7 @@ export const MalwareAnalysis = () => {
                   <div>
                     <span className="text-[10px] font-mono text-slate-400">DETONATION VERDICT</span>
                     <h4 className="text-base font-bold font-mono text-slate-100 capitalize">
-                      {hashLookupResult.verdict || 'No specific threat'}
+                      {hashLookupResult.verdict || 'Verdict unavailable'}
                     </h4>
                     <span className="text-[11px] font-mono text-slate-400">
                       SHA256: {hashLookupResult.sha256}
@@ -536,19 +242,19 @@ export const MalwareAnalysis = () => {
                       <span className="text-[10px] font-mono text-slate-500 block">THREAT SCORE</span>
                       <span
                         className={`text-xl font-bold font-mono ${
-                          (hashLookupResult.threat_score || 0) >= 70
+                          hashLookupResult.threat_score >= 70
                             ? 'text-rose-400'
-                            : (hashLookupResult.threat_score || 0) >= 30
+                            : hashLookupResult.threat_score >= 30
                             ? 'text-amber-400'
-                            : 'text-emerald-400'
+                            : hashLookupResult.threat_score == null ? 'text-slate-400' : 'text-emerald-400'
                         }`}
                       >
-                        {hashLookupResult.threat_score ?? 0}/100
+                        {hashLookupResult.threat_score == null ? 'Unavailable' : hashLookupResult.threat_score + '/100'}
                       </span>
                     </div>
-                    {hashLookupResult.report_url && (
+                    {falconReportUrl(hashLookupResult.report_url) && (
                       <a
-                        href={hashLookupResult.report_url}
+                        href={falconReportUrl(hashLookupResult.report_url)}
                         target="_blank"
                         rel="noreferrer"
                         className="soc-btn-secondary text-xs px-3 py-1.5 font-mono flex items-center gap-1.5"
@@ -570,13 +276,13 @@ export const MalwareAnalysis = () => {
                   <div className="p-3 rounded-lg bg-slate-950/80 border border-slate-800">
                     <span className="text-slate-500 text-[10px] block">SUBMITTED AT</span>
                     <span className="text-slate-300 block mt-1">
-                      {hashLookupResult.submitted_at || 'Recent telemetry'}
+                      {hashLookupResult.submitted_at || 'Unavailable'}
                     </span>
                   </div>
                   <div className="p-3 rounded-lg bg-slate-950/80 border border-slate-800">
                     <span className="text-slate-500 text-[10px] block">ANALYSIS TIMESTAMP</span>
                     <span className="text-slate-300 block mt-1">
-                      {hashLookupResult.analysis_start_time || 'Completed'}
+                      {hashLookupResult.analysis_start_time || 'Unavailable'}
                     </span>
                   </div>
                 </div>
@@ -595,14 +301,15 @@ export const MalwareAnalysis = () => {
               </div>
 
               {/* Feed Filters */}
-              <div className="flex items-center gap-2">
-                <div className="relative">
+              <div className="flex items-center flex-wrap gap-2 max-w-full">
+                <div className="relative min-w-0 max-w-full">
                   <input
                     type="text"
                     value={feedSearch}
                     onChange={(e) => setFeedSearch(e.target.value)}
-                    placeholder="Filter feed by name, hash, OS..."
-                    className="bg-[#080d19] border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-400 font-mono w-56"
+                    aria-label="Filter Falcon feed"
+                    placeholder="Name, hash, or OS"
+                    className="bg-[#080d19] border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-400 font-mono w-56 max-w-full"
                   />
                   {feedSearch && (
                     <button
@@ -615,6 +322,7 @@ export const MalwareAnalysis = () => {
                 </div>
 
                 <select
+                  aria-label="Falcon threat score filter"
                   value={feedFilter}
                   onChange={(e) => setFeedFilter(e.target.value)}
                   className="bg-[#080d19] border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-300 focus:outline-none font-mono"
@@ -651,7 +359,7 @@ export const MalwareAnalysis = () => {
                   </thead>
                   <tbody className="divide-y divide-slate-800/60">
                     {filteredFeed.map((item) => {
-                      const score = item.threat_score ?? 0;
+                      const score = item.threat_score;
                       const scoreBadge =
                         score >= 70
                           ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
@@ -668,7 +376,7 @@ export const MalwareAnalysis = () => {
                           </td>
                           <td className="py-3 max-w-xs">
                             <span className="font-semibold text-slate-200 block truncate" title={item.submit_name}>
-                              {item.submit_name || 'Anonymous Binary'}
+                              {item.submit_name || 'Name unavailable'}
                             </span>
                             <span className="text-[10px] text-slate-500 block truncate" title={item.sha256}>
                               {item.sha256}
@@ -676,7 +384,7 @@ export const MalwareAnalysis = () => {
                           </td>
                           <td className="py-3 text-slate-400">
                             <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-[10px]">
-                              {item.environment || 'Windows 10 64-bit'}
+                              {item.environment || 'Unavailable'}
                             </span>
                           </td>
                           <td className="py-3">
@@ -685,11 +393,11 @@ export const MalwareAnalysis = () => {
                                 item.av_detect > 0 ? 'text-rose-400' : 'text-slate-400'
                               }`}
                             >
-                              {item.av_detect ?? 0} engines
+                              {item.av_detect == null ? 'Unavailable' : item.av_detect + ' engines'}
                             </span>
                           </td>
                           <td className="py-3 text-[11px] text-slate-400">
-                            {item.analysis_start_time || 'Just now'}
+                            {item.analysis_start_time || 'Unavailable'}
                           </td>
                           <td className="py-3 text-right">
                             <div className="flex items-center justify-end gap-2">
@@ -699,9 +407,9 @@ export const MalwareAnalysis = () => {
                               >
                                 Inspect
                               </button>
-                              {item.report_url && (
+                              {falconReportUrl(item.report_url) && (
                                 <a
-                                  href={item.report_url}
+                                  href={falconReportUrl(item.report_url)}
                                   target="_blank"
                                   rel="noreferrer"
                                   className="p-1 rounded bg-slate-900 border border-slate-800 hover:text-violet-400 text-slate-400"
@@ -721,9 +429,5 @@ export const MalwareAnalysis = () => {
             )}
           </div>
         </div>
-      )}
-    </div>
   );
-};
-
-export default MalwareAnalysis;
+}

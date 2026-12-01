@@ -72,7 +72,6 @@ class HybridAnalysisClient:
             "authenticated": True,
             "api_key_masked": f"{self.api_key[:6]}...{self.api_key[-4:]}" if self.api_key else None,
             "key_id": self.api_id,
-            "user": data.get("user", {}),
             "auth_level": data.get("auth_level"),
             "auth_level_name": data.get("auth_level_name"),
             "system_version": version,
@@ -86,9 +85,13 @@ class HybridAnalysisClient:
     def get_live_threat_feed(self, limit: int = 30) -> List[Dict[str, Any]]:
         """Retrieve recent detonations from the global live sandbox feed."""
         data = self._get("feed/latest", timeout=20)
-        items = data.get("data", [])
+        items = data.get("data", []) if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            raise ValueError("Unexpected Falcon feed format")
         results = []
         for item in items[:limit]:
+            if not isinstance(item, dict):
+                continue
             results.append({
                 "job_id": item.get("job_id"),
                 "sha256": item.get("sha256"),
@@ -96,9 +99,9 @@ class HybridAnalysisClient:
                 "submit_name": item.get("submit_name"),
                 "threat_score": item.get("threat_score"),
                 "threat_level": item.get("threat_level"),
-                "threat_level_human": item.get("threat_level_human") or "no specific threat",
-                "verdict": item.get("threat_level_human") or "unknown",
-                "av_detect": item.get("av_detect", 0),
+                "threat_level_human": item.get("threat_level_human"),
+                "verdict": item.get("threat_level_human"),
+                "av_detect": item.get("av_detect"),
                 "environment": item.get("environment_description"),
                 "analysis_start_time": item.get("analysis_start_time"),
                 "report_url": f"https://www.hybrid-analysis.com{item.get('report_url')}" if item.get("report_url") else None,
@@ -112,7 +115,7 @@ class HybridAnalysisClient:
         return {
             "sha256": clean_hash,
             "threat_score": data.get("threat_score"),
-            "verdict": data.get("verdict") or "no specific threat",
+            "verdict": data.get("verdict"),
             "submitted_at": data.get("submitted_at"),
             "analysis_start_time": data.get("analysis_start_time"),
             "multiscan_result": data.get("multiscan_result"),

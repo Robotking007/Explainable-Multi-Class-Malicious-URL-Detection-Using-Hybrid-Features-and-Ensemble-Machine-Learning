@@ -1,263 +1,161 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import ReactFlow, {
-  Controls,
-  Background,
-  applyNodeChanges,
-  applyEdgeChanges,
-  MarkerType
-} from 'reactflow';
+import { useEffect, useMemo, useState } from 'react';
+import ReactFlow, { Background, BaseEdge, Controls, EdgeText, Handle, Position, applyNodeChanges, getBezierPath } from 'reactflow';
 import 'reactflow/dist/style.css';
-import {
-  GitFork,
-  Search,
-  Maximize2,
-  Info,
-  Server,
-  Globe,
-  Layers,
-  ShieldAlert,
-  ShieldCheck,
-  RefreshCw,
-  Cpu,
-  Radio,
-  Sparkles
-} from 'lucide-react';
-import graphService from '../services/graphService';
-import LoadingSpinner from '../components/common/LoadingSpinner';
-import ErrorBanner from '../components/common/ErrorBanner';
+import { ArrowUpRight, Expand, GitFork, Network, Shrink } from 'lucide-react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { Busy, EmptyPanel, ErrorNotice, WorkspaceHeading } from '../components/workspace/WorkspaceUI';
+import api from '../services/api';
+import { webUrl } from '../utils/webUrl';
+import useRequestScope from '../utils/requestScope';
 
-// Custom node rendering for different SOC infrastructure entities
-const CustomNode = ({ data, selected }) => {
-  const isUrl = data.category?.includes('URL');
-  const isDomain = data.category?.includes('Domain');
-  const isIp = data.category?.includes('IP');
-  const isAsn = data.category?.includes('Autonomous');
-
-  const borderClass = isUrl
-    ? 'border-cyan-400 bg-cyan-950/40 text-cyan-200'
-    : isDomain
-    ? 'border-violet-400 bg-violet-950/40 text-violet-200'
-    : isIp
-    ? 'border-rose-400 bg-rose-950/40 text-rose-200'
-    : 'border-amber-400 bg-amber-950/40 text-amber-200';
-
-  return (
-    <div
-      className={`px-3 py-2.5 rounded-xl border-2 shadow-lg backdrop-blur-md font-mono text-xs min-w-[170px] max-w-[240px] transition-all ${borderClass} ${
-        selected ? 'ring-2 ring-white scale-105' : ''
-      }`}
-    >
-      <div className="flex items-center justify-between gap-1 text-[9px] uppercase tracking-wider opacity-80 mb-1">
-        <span>{data.category || 'Node'}</span>
-        {data.risk && (
-          <span className="px-1 py-0.2 rounded bg-black/60 font-bold">{data.risk}</span>
-        )}
-      </div>
-      <div className="font-bold truncate text-[11px] text-slate-100">{data.label}</div>
-    </div>
-  );
+const TYPES = {
+  urlNode: ['URL', '#82a5ff'], domainNode: ['Hostname', '#ad96ff'],
+  ipNode: ['IP address', '#53ceb7'], asnNode: ['ASN', '#eac372'], certNode: ['Certificate', '#ec9aab'],
 };
 
-export const InfrastructureGraph = () => {
-  const [targetQuery, setTargetQuery] = useState('http://bank-secure-update.account-verification.xyz/login.php');
+function InfrastructureNode({ data, type, selected }) {
+  return <div className={'infrastructure-node' + (selected ? ' selected' : '')} style={{ '--entity-color': TYPES[type]?.[1] || '#82a5ff' }}>
+    <Handle type="target" position={Position.Top} isConnectable={false} />
+    <small>{data.category || TYPES[type]?.[0]}</small><strong title={data.label}>{data.label}</strong>
+    <Handle type="source" position={Position.Bottom} isConnectable={false} />
+  </div>;
+}
+
+const nodeTypes = Object.fromEntries(Object.keys(TYPES).map(type => [type, InfrastructureNode]));
+
+const EDGE_STROKE = { stroke: '#71809d', strokeWidth: 1.5 };
+const EDGE_LABEL = { fill: '#b8c5da', fontSize: 12, fontWeight: 600 };
+const EDGE_LABEL_BACKGROUND = { fill: '#1a2231', fillOpacity: 1 };
+const EDGE_LABEL_PADDING = [6, 4];
+
+function InfrastructureEdge({ label, data, ...edge }) {
+  const [path, labelX, labelY] = getBezierPath(edge);
+  return <g className="infrastructure-edge" data-muted={data.muted}>
+    <BaseEdge {...edge} path={path} style={EDGE_STROKE} />
+    {data.highlighted && <path className="infrastructure-trace" d={path} pathLength="1" aria-hidden="true" />}
+    {label && <EdgeText x={labelX} y={labelY} label={label} labelStyle={EDGE_LABEL}
+      labelBgStyle={EDGE_LABEL_BACKGROUND} labelBgPadding={EDGE_LABEL_PADDING} labelBgBorderRadius={3} />}
+  </g>;
+}
+
+const edgeTypes = { infrastructure: InfrastructureEdge };
+
+export default function InfrastructureGraph() {
+  const requestSignal = useRequestScope();
+  const [params] = useSearchParams();
+  const parent = params.get('scan');
+  const [target, setTarget] = useState(params.get('url') || '');
   const [nodes, setNodes] = useState([]);
-  const [edges, setEdges] = useState([]);
-  const [selectedEntity, setSelectedEntity] = useState(null);
-  const [loading, setLoading] = useState(false);
+  const [graph, setGraph] = useState(null);
+  const [hidden, setHidden] = useState([]);
+  const [expanded, setExpanded] = useState(false);
+  const [instance, setInstance] = useState(null);
   const [error, setError] = useState(null);
-  const [isDemoMode, setIsDemoMode] = useState(false);
+  const [busy, setBusy] = useState(false);
 
-  const nodeTypes = useMemo(() => ({
-    urlNode: CustomNode,
-    domainNode: CustomNode,
-    ipNode: CustomNode,
-    asnNode: CustomNode,
-    certNode: CustomNode
-  }), []);
-
-  const onNodesChange = useCallback(
-    (changes) => setNodes((nds) => applyNodeChanges(changes, nds)),
-    []
-  );
-
-  const onEdgesChange = useCallback(
-    (changes) => setEdges((eds) => applyEdgeChanges(changes, eds)),
-    []
-  );
-
-  const onNodeClick = useCallback((_, node) => {
-    setSelectedEntity(node);
-  }, []);
-
-  const loadGraph = async (target = targetQuery, forceDemo = false) => {
-    setLoading(true);
-    setError(null);
-    setSelectedEntity(null);
-
-    if (forceDemo) {
-      const demo = graphService.getDemoGraph(target);
-      setNodes(demo.nodes);
-      setEdges(demo.edges);
-      setIsDemoMode(true);
-      setLoading(false);
-      return;
-    }
-
-    try {
-      const res = await graphService.getInfrastructureGraph(target);
-      setNodes(res.nodes);
-      setEdges(res.edges);
-      setIsDemoMode(false);
-    } catch (err) {
-      // Backend graph endpoint was not available: fallback smoothly to clearly-marked DEMO mode as specified
-      const demo = graphService.getDemoGraph(target);
-      setNodes(demo.nodes);
-      setEdges(demo.edges);
-      setIsDemoMode(true);
-      setError('Live URLInfraGNN backend endpoint was not available. Activated clearly labeled Demonstration Topology Mode.');
-    } finally {
-      setLoading(false);
-    }
-  };
+  const shown = nodes.filter(node => !hidden.includes(node.type));
+  const selected = shown.find(node => node.selected);
+  const selectedId = selected?.id;
+  const edges = useMemo(() => {
+    if (!graph) return [];
+    const shownIds = new Set(graph.nodes.filter(node => !hidden.includes(node.type)).map(node => node.id));
+    return graph.edges.filter(edge => shownIds.has(edge.source) && shownIds.has(edge.target)).map(edge => {
+      const highlighted = edge.source === selectedId || edge.target === selectedId;
+      return {
+        ...edge,
+        type: 'infrastructure',
+        data: { highlighted, muted: Boolean(selectedId && !highlighted) },
+        label: edge.label?.replaceAll('_', ' ').toLowerCase(),
+      };
+    });
+  }, [graph, hidden, selectedId]);
 
   useEffect(() => {
-    loadGraph(targetQuery);
-  }, []);
+    if (!instance) return;
+    const frame = window.requestAnimationFrame(() => instance.fitView({ padding: 0.23 }));
+    return () => window.cancelAnimationFrame(frame);
+  }, [instance, graph, hidden, expanded]);
 
-  return (
-    <div className="space-y-6">
-      {/* Page Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-800">
-        <div>
-          <div className="flex items-center gap-2">
-            <span className="soc-badge-cyan text-xs font-mono">GNN TOPOLOGY</span>
-            <span className="text-xs text-slate-400 font-mono">• URLInfraGNN Spatial Graph</span>
-          </div>
-          <h1 className="text-2xl font-bold text-slate-100 font-mono tracking-tight mt-1">
-            Infrastructure Graph Visualization
-          </h1>
-          <p className="text-xs text-slate-400 max-w-2xl mt-1">
-            Multi-relational graph network mapping dependencies between URLs, Host Domains, BGP Autonomous Systems, and IP endpoints.
-          </p>
-        </div>
+  useEffect(() => {
+    if (!expanded) return undefined;
+    function closeOnEscape(event) {
+      if (event.key === 'Escape' && !event.defaultPrevented) setExpanded(false);
+    }
+    window.addEventListener('keydown', closeOnEscape);
+    return () => window.removeEventListener('keydown', closeOnEscape);
+  }, [expanded]);
 
-        {/* Demo Mode Indicator */}
-        <div className="flex items-center gap-2">
-          {isDemoMode && (
-            <span className="px-3 py-1.5 rounded-lg bg-amber-500/10 text-amber-400 border border-amber-500/30 text-xs font-mono flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>DEMONSTRATION TOPOLOGY MODE</span>
-            </span>
-          )}
-        </div>
-      </div>
+  async function load(event) {
+    event.preventDefault();
+    setError(null);
+    let url;
+    try { url = webUrl(target); }
+    catch { setError('Enter an HTTP or HTTPS URL or domain.'); return; }
+    const signal = requestSignal();
+    setBusy(true);
+    try {
+      const { data, headers } = await api.post('/api/graph/infrastructure', { target: url },
+        { signal, headers: parent ? { 'X-CyberXAI-Investigation': parent } : undefined });
+      if (signal.aborted) return;
+      setGraph({ ...data, id: headers['x-investigation-id'] });
+      setNodes(data.nodes);
+      setHidden([]);
+    } catch (failure) { if (signal.aborted) return; setError(failure); setNodes([]); setGraph(null); }
+    finally { if (!signal.aborted) setBusy(false); }
+  }
 
-      {/* Query Bar */}
-      <div className="soc-card p-4 flex flex-col sm:flex-row gap-3">
-        <input
-          type="text"
-          value={targetQuery}
-          onChange={(e) => setTargetQuery(e.target.value)}
-          placeholder="Target URL or Domain..."
-          className="flex-1 bg-[#080d19] border border-slate-700/80 rounded-xl px-4 py-2.5 text-xs text-slate-100 font-mono focus:outline-none focus:border-cyan-400"
-        />
-        <button
-          onClick={() => loadGraph(targetQuery, false)}
-          disabled={loading}
-          className="soc-btn-primary px-5 py-2.5 text-xs font-mono"
-        >
-          <Search className="w-4 h-4" />
-          <span>Fetch Topology</span>
-        </button>
-        <button
-          onClick={() => loadGraph(targetQuery, true)}
-          disabled={loading}
-          className="soc-btn-secondary px-4 py-2.5 text-xs font-mono"
-        >
-          <span>Load Demo Schema</span>
-        </button>
-      </div>
-
-      {/* Notice Banner */}
-      {isDemoMode && (
-        <div className="p-3.5 rounded-xl bg-amber-950/20 border border-amber-500/25 flex items-start gap-3 text-xs text-amber-200">
-          <Info className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
-          <div>
-            <span className="font-bold font-mono">Academic Demonstration Notice: </span>
-            <span>
-              This graph displays synthetic topology structure adhering to the URLInfraGNN relational schema (URL → Domain → IP → ASN).
-              No fabricated intelligence is represented as live detection.
-            </span>
+  return <>
+    <WorkspaceHeading label="Investigation" title="Infrastructure Graph"
+      description="Explore observed URL, hostname, DNS, and ASN relationships." />
+    <section className="workspace-panel flagship-panel investigation-toolbar">
+      <form className="flagship-form" onSubmit={load}>
+        <label>Target URL or domain<input className="soc-input technical" required value={target}
+          onChange={event => setTarget(event.target.value)} readOnly={!!parent} disabled={busy} maxLength={4096} placeholder="https://example.com" /></label>
+        <button className="soc-btn-primary" disabled={busy}><Network size={16} />{busy ? 'Loading…' : 'Build graph'}</button>
+      </form>
+      <ErrorNotice error={error} />
+    </section>
+    <div className="graph-results" aria-busy={busy}>
+    {busy ? <div className="investigation-stage graph-stage"><Busy text="Retrieving infrastructure relationships" /></div> : graph ?
+      <section className={'soc-card workspace-panel infrastructure-panel' + (expanded ? ' expanded' : '')}>
+        <div className="workspace-panel-heading"><div><h2>Observed topology</h2><p>{shown.length} of {nodes.length} entities · {edges.length} relationships in view</p></div>
+          <div className="workspace-actions">
+            {graph.id && <Link className="workspace-inline-link" to={'/scan-history?scan=' + graph.id}>Saved evidence <ArrowUpRight size={14} /></Link>}
+            <button className="workspace-icon-button" aria-label={expanded ? 'Exit fullscreen' : 'Fullscreen graph'} onClick={() => setExpanded(!expanded)}>
+              {expanded ? <Shrink size={18} /> : <Expand size={18} />}
+            </button>
           </div>
         </div>
-      )}
-
-      {loading && (
-        <LoadingSpinner
-          message="Constructing GNN Infrastructure Adjacency Matrix"
-          subtext="Mapping edges across DNS records, ASN routing, and SSL certificates..."
-        />
-      )}
-
-      {/* Graph Canvas & Entity Details Drawer */}
-      <div className="soc-card overflow-hidden h-[620px] flex flex-col lg:flex-row relative">
-        {/* Main Flow Canvas */}
-        <div className="flex-1 h-full relative">
-          <ReactFlow
-            nodes={nodes}
-            edges={edges}
-            onNodesChange={onNodesChange}
-            onEdgesChange={onEdgesChange}
-            onNodeClick={onNodeClick}
-            nodeTypes={nodeTypes}
-            fitView
-            attributionPosition="bottom-left"
-          >
-            <Background color="#1e293b" gap={20} size={1} />
-            <Controls className="bg-slate-900 border border-slate-700 text-slate-200" />
-          </ReactFlow>
+        <div className="workspace-actions infrastructure-filters" role="group" aria-label="Visible entity types">
+          {Object.entries(TYPES).filter(([type]) => nodes.some(node => node.type === type)).map(([type, [name, color]]) =>
+            <label key={type}><input type="checkbox" checked={!hidden.includes(type)} onChange={() => {
+              if (!hidden.includes(type) && selected?.type === type) {
+                setNodes(current => current.map(node => node.id === selectedId ? { ...node, selected: false } : node));
+              }
+              setHidden(old => old.includes(type) ? old.filter(item => item !== type) : [...old, type]);
+            }} /><i aria-hidden="true" style={{ background: color }} />{name}</label>)}
         </div>
-
-        {/* Selected Entity Inspector Panel */}
-        <div className="w-full lg:w-80 border-t lg:border-t-0 lg:border-l border-slate-800 bg-[#090d1a] p-5 flex flex-col justify-between font-mono text-xs overflow-y-auto">
-          {selectedEntity ? (
-            <div className="space-y-4">
-              <div className="pb-3 border-b border-slate-800">
-                <span className="text-[10px] text-slate-400 uppercase">Entity Inspection</span>
-                <h3 className="text-sm font-bold text-cyan-300 break-all mt-1">
-                  {selectedEntity.data?.label}
-                </h3>
-                <span className="soc-badge-cyan text-[10px] mt-2">
-                  {selectedEntity.data?.category}
-                </span>
-              </div>
-
-              <div className="space-y-2 text-[11px]">
-                {Object.entries(selectedEntity.data || {}).map(([k, v]) => {
-                  if (k === 'label' || k === 'category') return null;
-                  return (
-                    <div key={k} className="p-2.5 rounded bg-slate-900 border border-slate-800">
-                      <span className="text-slate-400 block uppercase text-[10px]">{k}:</span>
-                      <span className="text-slate-200 font-semibold">{String(v)}</span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          ) : (
-            <div className="flex flex-col items-center justify-center text-center p-6 text-slate-500 my-auto">
-              <GitFork className="w-8 h-8 text-slate-600 mb-2" />
-              <p className="text-xs">Select any node in the graph to inspect spatial attributes & GNN embeddings.</p>
-            </div>
-          )}
-
-          <div className="pt-4 border-t border-slate-800 text-[10px] text-slate-500">
-            URLInfraGNN Relational Graph Engine
+        <div className="infrastructure-layout">
+          <div className="infrastructure-canvas">
+            <ReactFlow nodes={shown} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} onInit={setInstance}
+              onNodesChange={changes => setNodes(current => applyNodeChanges(changes.filter(change => change.type !== 'remove'), current))}
+              fitView zoomOnScroll={false} nodesConnectable={false} deleteKeyCode={null} minZoom={0.2} maxZoom={2.5}>
+              <Background color="#344054" gap={20} size={1} /><Controls showInteractive={false} />
+            </ReactFlow>
           </div>
+          <aside className="infrastructure-inspector">
+            <h3>{selected ? 'Entity details' : 'Investigation context'}</h3>
+            {selected ? <dl className="infrastructure-entity-details" key={selected.id}>{Object.entries(selected.data || {}).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{String(value ?? '—')}</dd></div>)}</dl> :
+              <p className="workspace-muted">Select a node to inspect its attributes and highlight its relationships.</p>}
+            <h3 className="infrastructure-model">Model output</h3>
+            <p className="workspace-muted">{graph.meta?.model_name || graph.meta?.gnnModel || 'Model source unavailable'}</p>
+            <p className="technical">{graph.meta?.verdict || 'Unavailable'} {graph.meta?.confidence == null ? '' : (graph.meta.confidence * 100).toFixed(1) + '%'}</p>
+            <p className="workspace-muted">Graph attention values describe model weights.</p>
+            {Array.isArray(graph.meta?.attention) && graph.meta.attention.map((item, index) =>
+              <div className="infrastructure-attention" key={index}><span>{item.node}</span><strong>{Number(item.attention_weight).toFixed(3)}</strong></div>)}
+          </aside>
         </div>
-      </div>
+      </section> : <div className="investigation-stage graph-stage"><EmptyPanel icon={GitFork} title="Awaiting infrastructure evidence" text="Build a graph to inspect the host and its observed network relationships." /></div>}
     </div>
-  );
-};
-
-export default InfrastructureGraph;
+  </>;
+}

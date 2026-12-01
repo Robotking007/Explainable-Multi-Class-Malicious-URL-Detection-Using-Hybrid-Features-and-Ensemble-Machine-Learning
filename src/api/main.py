@@ -7,7 +7,7 @@ dashboard displays real predictions, real SHAP explanations, GNN infrastructure
 graph topologies, dynamic sandbox escalations, and host intelligence.
 
 Endpoints:
-  GET  /                              serves frontend/code.html (the dashboard)
+  GET  /                              API service information
   GET  /api/health                    liveness + which models loaded
   POST /api/url/predict               {url} -> Module B prediction + SHAP
   POST /api/analyze-url               alias for /api/url/predict
@@ -21,7 +21,6 @@ Endpoints:
   POST /api/analyze-malware           multipart file -> SHA-256 identification
   GET  /api/malware/modules-status    status of loaded malware modules
   GET  /api/history                   retrieve recent scan history
-  POST /api/history                   persist scan event
   POST /api/chat                      interactive security analyst assistant
   GET  /api/metrics                   live KPI metrics read from reports/*.json
 """
@@ -32,10 +31,9 @@ import ipaddress
 import json
 import logging
 import re
+import socket
 import sys
-import tempfile
 import time
-from threading import RLock
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -43,10 +41,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
-from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form
+from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form, Request
+from pydantic import BaseModel, Field
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -60,13 +61,86 @@ from api.chatbot import ask_chatbot, get_model_name  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="CyberXAI Detection API")
+from .accounts import allowed_origins, authenticate, flag, request_guard, router as account_router
+from .investigations import InvestigationRoute, owned_scan, redact_target, router as investigation_router
+from .store import AnalysisResult, Session, record_activity
 
+app = FastAPI(title="CyberXAI Detection API")
+app.router.route_class = InvestigationRoute
+app.include_router(account_router)
+app.include_router(investigation_router)
+
+PUBLIC_PATHS = {"/", "/health", "/api/health", "/docs", "/openapi.json", "/redoc"}
+ADMIN_ACTIONS = {"/api/models/load-from-hf", "/api/models/sync-hf", "/api/models/reload-cache"}
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_error(_, exc):
+    details = [{"loc": error["loc"], "msg": error["msg"]} for error in exc.errors()]
+    return JSONResponse({"detail": details}, status_code=422)
+
+
+@app.middleware("http")
+async def authorize_workspace(request, call_next):
+    path = request.url.path.rstrip("/") or "/"
+    public = path in PUBLIC_PATHS or path in {
+        "/api/account/configuration", "/api/account/register", "/api/account/login",
+        "/api/account/forgot-password", "/api/account/reset-password",
+        "/api/account/verify-email", "/api/account/resend-verification",
+    }
+    try:
+        if path not in PUBLIC_PATHS:
+            request_guard(request)
+        if not public and request.method != "OPTIONS":
+            request.state.identity = await run_in_threadpool(authenticate, request)
+            if path in ADMIN_ACTIONS and request.state.identity.role != "admin":
+                raise HTTPException(403, "Model management requires an administrator")
+        response = await call_next(request)
+    except HTTPException as exc:
+        response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+    if path not in PUBLIC_PATHS or path == "/":
+        response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    return response
+
+class FileUploadLimit:
+    """Reject oversized bodies before multipart parsing can spool them."""
+    paths = {"/api/analyze-malware", "/api/malware/analyze", "/api/v1/malware/scan", "/malware/predict"}
+    max_bytes = 100 * 1024 * 1024 + 128 * 1024
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "POST" or scope["path"].rstrip("/") not in self.paths:
+            return await self.app(scope, receive, send)
+        length = Headers(scope=scope).get("content-length", "")
+        if length.isdecimal() and int(length) > self.max_bytes:
+            response = JSONResponse({"detail": "Upload exceeds the server limit"}, status_code=413)
+            return await response(scope, receive, send)
+        total = 0
+
+        async def bounded_receive():
+            nonlocal total
+            message = await receive()
+            total += len(message.get("body", b""))
+            if total > self.max_bytes:
+                raise HTTPException(413, "Upload exceeds the server limit")
+            return message
+
+        return await self.app(scope, bounded_receive, send)
+
+
+app.add_middleware(FileUploadLimit)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=sorted(allowed_origins()),
+    allow_credentials=True,
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["Accept", "Content-Type", "X-Client-Platform", "X-CyberXAI-CSRF", "X-CyberXAI-Investigation"],
+    expose_headers=["Content-Disposition", "X-Investigation-ID"],
 )
 
 
@@ -132,51 +206,10 @@ class DynamicRequest(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    message: str
+    message: str = Field(max_length=3000)
+    scan_id: Optional[str] = Field(default=None, max_length=64)
     context: Optional[dict] = None
-    history: Optional[list[dict]] = None
-
-
-# ==========================================
-# PERSISTENT SCAN HISTORY
-# ==========================================
-
-HISTORY_FILE = ROOT / "reports" / "scan_history.json"
-
-
-_HISTORY_LOCK = RLock()
-
-
-def _load_history() -> list:
-    try:
-        with _HISTORY_LOCK, HISTORY_FILE.open(encoding="utf-8") as stream:
-            data = json.load(stream)
-        if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
-            raise ValueError("Invalid scan history format")
-        return data
-    except FileNotFoundError:
-        return []
-    except (OSError, ValueError) as exc:
-        logger.exception("Could not read scan history")
-        raise HTTPException(500, "Could not read scan history") from exc
-
-
-def _save_history(items: list):
-    temporary_path = None
-    try:
-        HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=HISTORY_FILE.parent, delete=False
-        ) as stream:
-            temporary_path = Path(stream.name)
-            json.dump(items[:200], stream, indent=2)
-        temporary_path.replace(HISTORY_FILE)
-    except (OSError, ValueError) as exc:
-        logger.exception("Could not write scan history")
-        raise HTTPException(500, "Could not write scan history") from exc
-    finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+    history: Optional[list[dict]] = Field(default=None, max_length=10)
 
 
 # ==========================================
@@ -201,73 +234,93 @@ FEATURE_DESCRIPTIONS = {
 }
 
 
-def _generate_url_explanation(url: str, model_name: str = "auto") -> dict:
-    requested_model = model_name.strip().lower()
-    if requested_model in ("gnn", "graph", "urlinfragnn"):
-        from url_pipeline.explain_gnn import predict_url_gnn
-        model_type = "URLInfraGNN"
-        method = "Graph attention weights"
-        try:
-            result = predict_url_gnn(url, include_network_intel=False)
-        except Exception as exc:
-            logger.exception("GNN explanation failed")
-            raise HTTPException(503, "The GNN explanation is unavailable") from exc
+URL_PROVENANCE = {
+    "deep_learning": ("HybridURLNet", "GradientSHAP", "HybridURLNet class logit"),
+    "gnn": ("URLInfraGNN", "Graph attention weights", "URLInfraGNN layer 2 edge attention"),
+    "ensemble": ("URL voting ensemble", "Random Forest TreeSHAP",
+                 "Fitted Random Forest component for the class selected by the ensemble"),
+}
+URL_MODEL_KEYS = {
+    "dl": "deep_learning", "deep_learning": "deep_learning", "hybridurlnet": "deep_learning",
+    "gnn": "gnn", "graph": "gnn", "urlinfragnn": "gnn",
+    "ensemble": "ensemble", "classical": "ensemble", "rf": "ensemble", "url voting ensemble": "ensemble",
+}
+
+
+def url_model_provenance(served_model: str) -> dict:
+    model_name, method, source = URL_PROVENANCE.get(served_model, (served_model, None, None))
+    return {"model_type": served_model, "model_name": model_name, "method": method, "explanation_source": source}
+
+
+def format_url_explanation(result: dict, served_model: str) -> dict:
+    provenance = url_model_provenance(served_model)
+    model_type, method = provenance["model_name"], provenance["method"]
+    features = []
+    if method == "Graph attention weights":
         features = [
-            {
-                "feature": entry["node"],
-                "impact": entry["attention_weight"],
-                "direction": "attention",
-                "description": entry["description"],
-            }
-            for entry in result["graph_attributions"]
+            {"feature": entry["node"], "impact": entry["attention_weight"],
+             "direction": "attention", "description": entry.get("description")}
+            for entry in result.get("graph_attributions") or []
         ]
     else:
-        if requested_model not in ("auto", "dl", "deep_learning", "hybridurlnet", "ensemble", "classical", "rf"):
-            raise HTTPException(400, "Unknown explanation model")
-        try:
-            if requested_model in ("ensemble", "classical", "rf"):
-                model_type, method = "URL voting ensemble", "Random forest TreeSHAP"
-                result = predict_url(url)
-            else:
-                from url_pipeline.explain_dl import predict_url_dl
-                model_type, method = "HybridURLNet", "GradientSHAP"
-                try:
-                    result = predict_url_dl(url, top_k=8, include_network_intel=False)
-                except Exception:
-                    if requested_model != "auto":
-                        raise
-                    model_type, method = "URL voting ensemble", "Random forest TreeSHAP"
-                    result = predict_url(url)
-        except Exception as exc:
-            logger.exception("URL explanation failed")
-            raise HTTPException(503, "The URL explanation is unavailable") from exc
-
-        features = []
-        for entry in result["top_features"]:
-            name = entry["feature"]
-            impact = entry["attribution"] if "attribution" in entry else entry["shap_value"]
+        for entry in result.get("top_features") or []:
+            name = entry.get("feature")
+            impact = entry.get("attribution", entry.get("shap_value"))
+            if name is None or impact is None:
+                continue
             features.append({
                 "feature": name.replace("_", " ").title(),
                 "impact": impact,
                 "direction": "positive" if impact >= 0 else "negative",
                 "description": FEATURE_DESCRIPTIONS.get(name, f"Input feature {name}"),
             })
-
-    pred_class = result["predicted_class"]
-    confidence = result["confidence"]
-    summary = f"{model_type} predicted {pred_class} with {confidence:.1%} confidence."
+    pred_class = result.get("predicted_class") or result.get("classification")
+    confidence = result.get("confidence")
+    summary = f"{model_type} predicted {pred_class or 'an unavailable class'}."
+    if confidence is not None:
+        summary = f"{model_type} predicted {pred_class} with {confidence:.1%} confidence."
     if not features:
         summary += " Feature attribution is unavailable for this result."
     return {
-        "model_type": model_type,
-        "model_name": model_type,
-        "method": method,
+        **provenance,
+        "explanation_available": bool(features),
         "prediction": pred_class,
-        "base_value": result.get("base_value"),
+        "probabilities": result.get("probabilities"),
+        "base_value": result.get("base_value") if features else None,
         "output_value": confidence,
         "summary": summary,
         "top_features": features,
     }
+
+
+
+def _run_url_model(url: str, requested: str) -> tuple[dict, str]:
+    selection = requested.strip().lower()
+    if selection != "auto" and selection not in URL_MODEL_KEYS:
+        raise HTTPException(400, "Unknown URL model")
+
+    def serve(model_key):
+        if model_key == "gnn":
+            from url_pipeline.explain_gnn import predict_url_gnn
+            return predict_url_gnn(url)
+        if model_key == "deep_learning":
+            from url_pipeline.explain_dl import predict_url_dl
+            return predict_url_dl(url)
+        return predict_url(url)
+
+    try:
+        if selection != "auto":
+            served = URL_MODEL_KEYS[selection]
+            return serve(served), served
+        if (ROOT / "models" / "url_dl_model.pt").is_file():
+            try:
+                return serve("deep_learning"), "deep_learning"
+            except Exception:
+                logger.warning("Automatic URL analysis fell back to the voting ensemble", exc_info=True)
+        return serve("ensemble"), "ensemble"
+    except Exception as exc:
+        logger.exception("URL model request failed")
+        raise HTTPException(503, "The URL model is currently unavailable") from exc
 
 
 # ==========================================
@@ -276,11 +329,7 @@ def _generate_url_explanation(url: str, model_name: str = "auto") -> dict:
 
 @app.get("/")
 def index():
-    page = ROOT / "frontend" / "code.html"
-    if not page.exists():
-        raise HTTPException(404, "frontend/code.html not found")
-    return FileResponse(page)
-
+    return {"service": "CyberXAI Detection API", "workspace": "/api/account/me"}
 
 @app.get("/api/health")
 @app.get("/health")
@@ -296,6 +345,7 @@ def health():
         "status": "ok",
         "online": True,
         "service": "CyberXAI Security Engine",
+        "features": {"dynamic_analysis": dynamic_inspection_enabled()},
         "models_present": models_present
     }
 
@@ -342,88 +392,34 @@ def url_predict(
         or "auto"
     ).strip().lower()
 
-    if mtype in ("gnn", "graph"):
-        try:
-            from url_pipeline.explain_gnn import predict_url_gnn
-            res = predict_url_gnn(cleaned_url)
-            served_model = "gnn"
-        except Exception as e:
-            raise HTTPException(500, f"GNN prediction failed: {e}")
-    elif mtype in ("dl", "deep_learning"):
-        try:
-            from url_pipeline.explain_dl import predict_url_dl
-            res = predict_url_dl(cleaned_url)
-            served_model = "deep_learning"
-        except Exception as e:
-            raise HTTPException(500, f"DL prediction failed: {e}")
-    elif mtype in ("ensemble", "classical", "rf"):
-        try:
-            res = predict_url(cleaned_url)
-            served_model = "ensemble"
-        except Exception as e:
-            raise HTTPException(500, f"Ensemble prediction failed: {e}")
-    elif mtype == "auto":
-        try:
-            served_model = "ensemble"
-            if (ROOT / "models" / "url_dl_model.pt").exists():
-                try:
-                    from url_pipeline.explain_dl import predict_url_dl
-                    res = predict_url_dl(cleaned_url)
-                    served_model = "deep_learning"
-                except Exception:
-                    res = predict_url(cleaned_url)
-            else:
-                res = predict_url(cleaned_url)
-        except Exception as exc:
-            logger.exception("URL prediction failed")
-            raise HTTPException(503, "URL prediction is unavailable") from exc
-    else:
-        raise HTTPException(400, "Unknown prediction model")
+    res, served_model = _run_url_model(cleaned_url, mtype)
 
     # Enrich response format for UI normalization
     cls = res.get("predicted_class", "unknown")
     res["classification"] = cls
     res["prediction"] = cls
-    res["model_type"] = served_model
+    res.update(url_model_provenance(served_model))
     res["scan_id"] = f"scan-{uuid4().hex}"
     res["timestamp"] = datetime.now(timezone.utc).isoformat()
-    res["risk_level"] = "Safe" if cls.lower() == "benign" else "Suspicious" if cls.lower() == "phishing" else "Malicious"
+    res["risk_level"] = {"benign": "Safe", "phishing": "Suspicious", "malware": "Malicious", "defacement": "Malicious"}.get(cls.lower())
 
     return res
 
 
 @app.post("/api/url/predict-dl")
 def url_predict_dl_endpoint(req: URLRequest):
-    """Direct endpoint strictly invoking the Deep Learning (HybridURLNet) pipeline."""
+    """Run HybridURLNet."""
     if not req.url or not req.url.strip():
         raise HTTPException(400, "url must not be empty")
-    try:
-        from url_pipeline.explain_dl import predict_url_dl
-        res = predict_url_dl(req.url.strip())
-        cls = res.get("predicted_class", "unknown")
-        res["classification"] = cls
-        res["scan_id"] = f"scan-{int(time.time()*1000)}"
-        res["risk_level"] = "Safe" if cls.lower() == "benign" else "Suspicious" if cls.lower() == "phishing" else "Malicious"
-        return res
-    except Exception as e:
-        raise HTTPException(500, f"Deep Learning prediction failed: {e}")
+    return url_predict(URLRequest(url=req.url, model_type="dl"))
 
 
 @app.post("/api/url/predict-gnn")
 def url_predict_gnn_endpoint(req: URLRequest):
-    """Direct endpoint strictly invoking the Graph Neural Network (URLInfraGNN) pipeline."""
+    """Run the trained infrastructure GNN."""
     if not req.url or not req.url.strip():
         raise HTTPException(400, "url must not be empty")
-    try:
-        from url_pipeline.explain_gnn import predict_url_gnn
-        res = predict_url_gnn(req.url.strip())
-        cls = res.get("predicted_class", "unknown")
-        res["classification"] = cls
-        res["scan_id"] = f"scan-{int(time.time()*1000)}"
-        res["risk_level"] = "Safe" if cls.lower() == "benign" else "Suspicious" if cls.lower() == "phishing" else "Malicious"
-        return res
-    except Exception as e:
-        raise HTTPException(500, f"Graph Neural Network prediction failed: {e}")
+    return url_predict(URLRequest(url=req.url, model_type="gnn"))
 
 
 # ==========================================
@@ -459,7 +455,8 @@ def explain_url_endpoint(
         raise HTTPException(400, "A URL is required")
     _parse_web_target(target_url)
     target_model = (req.model if req and req.model else None) or model or "auto"
-    return _generate_url_explanation(target_url, target_model)
+    result, served_model = _run_url_model(target_url, target_model)
+    return {**format_url_explanation(result, served_model), "target_url": redact_target(target_url)}
 
 
 @app.get("/api/explainability/{scan_id}")
@@ -467,19 +464,27 @@ def explain_url_endpoint(
 @app.get("/api/explain")
 @app.get("/explain")
 def get_explanation_endpoint(
+    request: Request,
     scan_id: Optional[str] = None,
     id: Optional[str] = Query(None),
     scan_id_query: Optional[str] = Query(None, alias="scan_id"),
 ):
     target_id = scan_id or id or scan_id_query or ""
-    if target_id.startswith("http://") or target_id.startswith("https://"):
-        return _generate_url_explanation(target_id)
-    history = _load_history()
-    for item in history:
-        if item.get("id") == target_id and item.get("url"):
-            return _generate_url_explanation(item["url"], item.get("model_type") or "auto")
-    raise HTTPException(404, "No URL scan found for this ID")
-
+    actor = request.state.identity
+    with Session.begin() as db:
+        scan = owned_scan(db, actor.id, target_id)
+        stored = db.get(AnalysisResult, scan.id)
+        model_key = URL_MODEL_KEYS.get((scan.model or "").lower())
+        if scan.kind == "explainability" and stored:
+            result = {**stored.evidence, **(url_model_provenance(model_key) if model_key else {})}
+        elif scan.kind == "url" and stored:
+            if not model_key and stored.evidence.get("model_architecture", "").startswith("URLInfraGNN"):
+                model_key = "gnn"
+            result = format_url_explanation(stored.evidence, model_key or scan.model or "URL classifier")
+        else:
+            raise HTTPException(404, "URL explanation unavailable")
+        record_activity(db, actor.id, "explainability_opened", scan.id)
+    return {**result, "scan_id": target_id, "target_url": scan.target}
 
 # ==========================================
 # URL & HOST INTELLIGENCE ENDPOINTS
@@ -487,6 +492,8 @@ def get_explanation_endpoint(
 
 def _parse_web_target(target: str):
     try:
+        if not target or len(target) > 4096 or any(char.isspace() for char in target):
+            raise ValueError("Invalid URL length or whitespace")
         absolute_url = target if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", target) else f"http://{target}"
         parsed = urlsplit(absolute_url)
         hostname = parsed.hostname
@@ -494,7 +501,7 @@ def _parse_web_target(target: str):
         if (
             parsed.scheme in ("http", "https")
             and hostname
-            and not any(char.isspace() for char in hostname)
+            and parsed.username is None and parsed.password is None
             and port != 0
         ):
             return parsed
@@ -617,9 +624,9 @@ def graph_infrastructure_endpoint(
 
     pred_class = prediction["predicted_class"]
     confidence = prediction["confidence"]
-    asn_info = get_asn_features(domain)
-    ip = asn_info["resolved_ip"]
-    asn = asn_info["asn"]
+    asn_info = prediction.get("asn_info") or {}
+    ip = asn_info.get("resolved_ip")
+    asn = asn_info.get("asn")
     nodes = [
         {
             "id": "url-root", "type": "urlNode", "position": {"x": 250, "y": 50},
@@ -655,9 +662,11 @@ def graph_infrastructure_endpoint(
         "nodes": nodes,
         "edges": edges,
         "meta": {
-            "gnnModel": "URLInfraGNN Layer-3 Graph Attention Network",
+            "gnnModel": "URLInfraGNN",
+            **url_model_provenance("gnn"),
             "verdict": pred_class,
             "confidence": confidence,
+            "attention": prediction.get("graph_attributions"),
         },
     }
 
@@ -665,6 +674,21 @@ def graph_infrastructure_endpoint(
 # ==========================================
 # DYNAMIC SANDBOX ESCALATION
 # ==========================================
+
+def dynamic_inspection_enabled() -> bool:
+    return flag("CYBERXAI_ENABLE_DYNAMIC_ANALYSIS") and flag("CYBERXAI_DYNAMIC_EGRESS_ISOLATED")
+
+
+def require_public_target(parsed):
+    try:
+        addresses = {entry[4][0] for entry in socket.getaddrinfo(
+            parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM
+        )}
+        if not addresses or not all(ipaddress.ip_address(address).is_global for address in addresses):
+            raise HTTPException(400, "Dynamic inspection accepts only publicly routable destinations")
+    except (OSError, ValueError) as exc:
+        raise HTTPException(400, "The target could not be resolved to a public destination") from exc
+
 
 @app.get("/api/url/escalate")
 @app.post("/api/url/escalate")
@@ -691,11 +715,14 @@ def dynamic_analysis_start(
     url: Optional[str] = Query(None),
     target: Optional[str] = Query(None),
 ):
+    if not dynamic_inspection_enabled():
+        raise HTTPException(503, "Dynamic browser inspection requires an isolated outbound network")
     target_url = ((req.url or req.target if req else None) or url or target or "").strip()
     if not target_url:
         raise HTTPException(400, "A URL is required")
 
-    _parse_web_target(target_url)
+    parsed = _parse_web_target(target_url)
+    require_public_target(parsed)
     try:
         from url_pipeline.dynamic_agent import DynamicSecurityAgent
         agent_data = DynamicSecurityAgent(timeout_sec=7).run_investigation(target_url)
@@ -727,25 +754,30 @@ async def analyze_malware_file(
 ):
     size_limits_mb = {"cic-malmem-2022": 100, "bodmas-ember": 50, "malapi-2019": 25}
     if module_id not in size_limits_mb:
+        await file.close()
         raise HTTPException(400, "Unknown malware module")
     limit_mb = size_limits_mb[module_id]
 
     digest = hashlib.sha256()
     file_size = 0
-    while chunk := await file.read(1024 * 1024):
-        file_size += len(chunk)
-        if file_size > limit_mb * 1024 * 1024:
-            raise HTTPException(413, f"File exceeds the {limit_mb} MB limit")
-        digest.update(chunk)
+    try:
+        while chunk := await file.read(1024 * 1024):
+            file_size += len(chunk)
+            if file_size > limit_mb * 1024 * 1024:
+                raise HTTPException(413, f"File exceeds the {limit_mb} MB limit")
+            digest.update(chunk)
+    finally:
+        await file.close()
     if not file_size:
         raise HTTPException(400, "File is empty")
 
     return {
         "scan_id": f"mal-{uuid4().hex}",
-        "filename": filename or file.filename or "sample.bin",
+        "filename": (filename or file.filename or "sample.bin").replace("\\", "/").rsplit("/", 1)[-1][:255] or "sample.bin",
         "file_size": file_size,
         "sha256": digest.hexdigest(),
         "status": "hash_only",
+        "module_id": module_id,
         "predicted_class": None,
         "is_malware": None,
         "confidence": None,
@@ -756,6 +788,8 @@ async def analyze_malware_file(
 
 @app.get("/api/malware/modules-status")
 def malware_modules_status():
+    from malware_pipeline.explain_api_sequence import ARTIFACTS
+
     models_dir = ROOT / "models"
     datasets_dir = ROOT / "Dataset"
     modules = {
@@ -769,7 +803,7 @@ def malware_modules_status():
             ("malware_static_rf.joblib", "malware_static_xgb.joblib"),
         ),
     }
-    return {
+    readiness = {
         module_id: {
             "name": name,
             "status": "dataset_sample" if (datasets_dir / dataset).is_file() and all(
@@ -779,6 +813,12 @@ def malware_modules_status():
         }
         for module_id, (name, dataset, artifacts) in modules.items()
     }
+    readiness["malapi-2019"] = {
+        "name": "MalAPI2019 API Sequence Analysis",
+        "status": "prepared_sequence" if all((models_dir / artifact).is_file() for artifact in ARTIFACTS) else "unavailable",
+        "upload_classification": False,
+    }
+    return readiness
 
 
 @app.get("/api/malware/sample")
@@ -787,7 +827,8 @@ def malware_sample(
     row_index: Optional[int] = Query(None, ge=0),
 ):
     try:
-        return predict_sample(task=task, row_index=row_index)
+        return {**predict_sample(task=task, row_index=row_index), "module_id": "cic-malmem-2022",
+                "model_type": f"Memory Random Forest ({task})"}
     except Exception as e:
         raise HTTPException(500, f"malware sample failed: {e}")
 
@@ -795,33 +836,34 @@ def malware_sample(
 @app.get("/api/malware/static_sample")
 def malware_static_sample(row_index: Optional[int] = Query(None, ge=0)):
     try:
-        return predict_static_sample(row_index=row_index)
+        return {**predict_static_sample(row_index=row_index), "module_id": "bodmas-ember",
+                "model_type": "Static PE RF + XGBoost"}
     except FileNotFoundError as e:
         raise HTTPException(503, f"static malware model not trained yet: {e}")
     except Exception as e:
         raise HTTPException(500, f"static malware sample failed: {e}")
 
 
-# ==========================================
-# HISTORY ENDPOINTS
-# ==========================================
-
-@app.get("/api/history")
-def get_history():
-    return _load_history()
+class PreparedSequence(BaseModel):
+    sequence: str = Field(min_length=1, max_length=20000)
 
 
-@app.post("/api/history")
-def add_history(item: dict):
-    if not item.get("id"):
-        item["id"] = f"scan-{uuid4().hex}"
-    if not item.get("timestamp"):
-        item["timestamp"] = datetime.now(timezone.utc).isoformat()
-    with _HISTORY_LOCK:
-        history = _load_history()
-        updated = [item] + [h for h in history if h.get("id") != item["id"]]
-        _save_history(updated)
-    return {"status": "saved", "id": item["id"]}
+@app.post("/api/malware/api-sequence")
+def malware_api_sequence(payload: PreparedSequence):
+    from malware_pipeline.explain_api_sequence import predict_sequence
+
+    tokens = payload.sequence.replace(",", " ").split()
+    if not 2 <= len(tokens) <= 2000 or any(not re.fullmatch(r"[0-9]{1,8}", token) for token in tokens):
+        raise HTTPException(422, "Enter 2–2,000 numeric MalAPI2019 call IDs separated by whitespace or commas")
+    try:
+        return predict_sequence(tokens)
+    except FileNotFoundError as exc:
+        raise HTTPException(503, "MalAPI2019 model artifacts are unavailable") from exc
+    except ValueError as exc:
+        if str(exc).startswith("The sequence has no n-grams"):
+            raise HTTPException(422, str(exc)) from exc
+        logger.exception("MalAPI2019 inference failed")
+        raise HTTPException(503, "MalAPI2019 model could not process the sequence") from exc
 
 
 # ==========================================
@@ -832,15 +874,34 @@ def add_history(item: dict):
 @app.post("/api/assistant/query")
 @app.post("/api/chatbot")
 @app.post("/chat")
-def chat(req: ChatRequest):
+def chat(req: ChatRequest, request: Request):
     if not req.message or not req.message.strip():
         raise HTTPException(400, "message must not be empty")
+    actor = request.state.identity
+    context = req.context
+    if req.scan_id:
+        with Session() as db:
+            scan = owned_scan(db, actor.id, req.scan_id)
+            saved = db.get(AnalysisResult, scan.id)
+            context = {
+                "classification": scan.classification if scan.kind != "file" else None,
+                "confidence": scan.confidence if scan.kind != "file" else None,
+                "url": scan.target if scan.kind == "url" else None,
+                "model_type": scan.model if scan.kind != "file" else None,
+                "status": scan.status if scan.kind != "file" else "hash_only",
+                "probabilities": saved.evidence.get("probabilities") if saved else None,
+                "top_features": saved.evidence.get("top_features", []) if saved else [],
+            }
     try:
         model = get_model_name()
-        reply = ask_chatbot(req.message.strip(), req.context, req.history, model_name=model)
+        reply = ask_chatbot(req.message.strip(), context, req.history, model_name=model)
     except Exception:
         logger.warning("Gemini request failed")
+        with Session.begin() as db:
+            record_activity(db, actor.id, "copilot_request", req.scan_id, "failed")
         raise HTTPException(503, "The Gemini assistant is unavailable") from None
+    with Session.begin() as db:
+        record_activity(db, actor.id, "copilot_request", req.scan_id)
     return {
         "reply": reply,
         "response": reply,
@@ -862,6 +923,18 @@ def _read_json(path: Path) -> Optional[dict]:
             return json.load(f)
     except Exception:
         return None
+
+
+@app.get("/api/research/evaluations")
+def research_evaluations():
+    filenames = {
+        "url_dl": "url_dl_metrics.json", "url_gnn": "url_gnn_metrics.json",
+        "url_module_b": "url_module_b_metrics.json", "whois_ablation": "url_whois_ablation_metrics.json",
+        "malware_module_a_dynamic": "malware_module_a_dynamic_baseline_metrics.json",
+        "malware_module_a_static": "malware_module_a_static_baseline_metrics.json",
+        "malware_api_sequence": "malware_module_a_api_sequence_metrics.json",
+    }
+    return {key: _read_json(ROOT / "reports" / filename) for key, filename in filenames.items()}
 
 
 @app.get("/api/metrics")
@@ -1476,11 +1549,14 @@ def reload_model_cache():
 
 @app.get("/api/hybrid-analysis/status")
 @app.get("/api/hybrid-analysis/status/")
-def get_hybrid_analysis_status():
+def get_hybrid_analysis_status(request: Request):
     """Returns Falcon Sandbox / Hybrid Analysis authentication status, quota, and version."""
     try:
         from url_pipeline.hybrid_analysis_client import client as ha_client
         status = ha_client.get_account_status()
+        if request.state.identity.role != "admin":
+            status.pop("api_key_masked", None)
+            status.pop("key_id", None)
         return {
             "status": "connected",
             "provider": "CrowdStrike Falcon Sandbox (Hybrid Analysis v2)",
@@ -1519,12 +1595,15 @@ def get_hybrid_analysis_feed(limit: int = Query(25, ge=1, le=100)):
 @app.get("/api/hybrid-analysis/hash/{sha256}")
 @app.get("/api/hybrid-analysis/hash/{sha256}/")
 def lookup_hybrid_analysis_hash(sha256: str):
-    """Queries Hybrid Analysis multi-engine AV scan summary and threat verdict by SHA256 hash."""
+    """Retrieve a provider verdict for an existing SHA-256 identifier."""
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", sha256):
+        raise HTTPException(422, "Enter a valid SHA-256 identifier")
     try:
         from url_pipeline.hybrid_analysis_client import client as ha_client
         result = ha_client.lookup_hash(sha256)
         return {
             "status": "success",
+            "model_type": "CrowdStrike Falcon Sandbox",
             **result
         }
     except Exception as e:

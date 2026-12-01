@@ -20,9 +20,11 @@ export const hybridAnalysisService = {
   /**
    * Query multi-engine AV scan summary and threat verdict by SHA256 hash
    */
-  async lookupHash(sha256) {
+  async lookupHash(sha256, parentId) {
     const clean = sha256.trim();
-    const response = await apiClient.get(`/api/hybrid-analysis/hash/${encodeURIComponent(clean)}`);
+    const response = await apiClient.get(`/api/hybrid-analysis/hash/${encodeURIComponent(clean)}`, {
+      headers: parentId ? { 'X-CyberXAI-Investigation': parentId } : undefined,
+    });
     return response.data;
   },
 

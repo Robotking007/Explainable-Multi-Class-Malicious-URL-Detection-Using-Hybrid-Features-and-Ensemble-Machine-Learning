@@ -13,8 +13,15 @@ import {
 import chatbotService from '../../services/chatbotService';
 import { useBackend } from '../../context/BackendContext';
 import { useScans } from '../../context/ScanContext';
+import useReducedMotion from '../../utils/motion';
+import useRequestScope from '../../utils/requestScope';
 
 export const FloatingChatWidget = () => {
+  const { activeScan } = useScans();
+  return <ChatWidget key={activeScan?.id || 'general'} scanId={activeScan?.id} />;
+};
+
+function ChatWidget({ scanId }) {
   const [isOpen, setIsOpen] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
   const [messages, setMessages] = useState([
@@ -22,9 +29,8 @@ export const FloatingChatWidget = () => {
       id: 'welcome',
       role: 'assistant',
       content:
-        'Hello Analyst! I am the CyberX AI Security Assistant powered by Google Gemini 3.5 Flash. Ask me anything about GNN URL classification, malware families (CIC-MalMem-2022, BODMAS, MalAPI2019), or Explainable AI feature attributions.',
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      model: 'gemini-3.5-flash'
+        'Ask the CyberXAI Copilot to interpret a saved investigation or explain a model result. Responses are AI-generated.',
+      timestamp: ''
     }
   ]);
   const [input, setInput] = useState('');
@@ -32,18 +38,13 @@ export const FloatingChatWidget = () => {
   const [error, setError] = useState(null);
 
   const { isOnline } = useBackend();
-  const { activeScan } = useScans();
+  const requestSignal = useRequestScope();
+  const reducedMotion = useReducedMotion();
   const messagesEndRef = useRef(null);
 
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  };
-
   useEffect(() => {
-    if (isOpen) {
-      scrollToBottom();
-    }
-  }, [messages, isOpen]);
+    if (isOpen) messagesEndRef.current?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth' });
+  }, [messages, isOpen, reducedMotion]);
 
   const handleSend = async (textToSend) => {
     const text = textToSend || input;
@@ -61,25 +62,27 @@ export const FloatingChatWidget = () => {
     setInput('');
     setLoading(true);
 
+    const signal = requestSignal();
     try {
-      const res = await chatbotService.sendMessage(
-        text.trim(),
-        messages,
-        activeScan ? { target: activeScan.url || activeScan.fileName, risk: activeScan.riskLevel } : null
-      );
+      const history = messages.filter(message => message.id !== 'welcome' && message.id !== 'welcome-reset');
+      const res = await chatbotService.sendMessage(text.trim(), history, scanId, signal);
+      if (signal.aborted) return;
 
       const botMsg = {
         id: `b-${Date.now()}`,
         role: 'assistant',
         content: res.content,
-        model: res.model || 'gemini-3.5-flash',
+        model: res.model,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       };
       setMessages((prev) => [...prev, botMsg]);
     } catch (err) {
+      if (signal.aborted) return;
+      setMessages(previous => previous.filter(message => message.id !== userMsg.id));
+      setInput(current => current || userMsg.content);
       setError(err.message || 'Failed to query assistant from FastAPI server.');
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   };
 
@@ -89,8 +92,7 @@ export const FloatingChatWidget = () => {
         id: 'welcome-reset',
         role: 'assistant',
         content: 'Conversation cleared. How can I assist with your threat intelligence analysis?',
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        model: 'gemini-3.5-flash'
+        timestamp: ''
       }
     ]);
     setError(null);
@@ -99,28 +101,23 @@ export const FloatingChatWidget = () => {
   const suggestedQuestions = chatbotService.getSuggestedQuestions();
 
   return (
-    <div className="fixed bottom-5 right-5 z-40">
+    <div className="chat-dock">
       {/* Floating Toggle Button */}
-      {!isOpen && (
         <button
-          onClick={() => setIsOpen(true)}
-          className="group relative flex items-center gap-2.5 px-4 py-3 rounded-full bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-slate-950 font-bold shadow-glow-cyan transition-all duration-300 hover:scale-105 active:scale-95"
-          aria-label="Open AI Security Assistant"
+          onClick={() => setIsOpen(open => !open)}
+          className="soc-btn-secondary chat-dock-toggle"
+          aria-label={isOpen ? 'Close AI Security Assistant' : 'Open AI Security Assistant'}
+          aria-expanded={isOpen}
         >
-          <Bot className="w-5 h-5" />
-          <span className="text-xs tracking-wide font-mono hidden sm:inline">AI SECURITY ASSISTANT</span>
-          <span className="flex h-2.5 w-2.5 relative">
-            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-slate-900 opacity-75"></span>
-            <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-slate-950"></span>
-          </span>
+          <Bot size={17} />
+          <span className="hidden sm:inline">Copilot</span>
         </button>
-      )}
 
       {/* Floating Chat Panel */}
       {isOpen && (
         <div
-          className={`flex flex-col bg-[#0c1222] border border-cyan-500/30 rounded-2xl shadow-2xl overflow-hidden transition-all duration-300
-            ${isExpanded ? 'w-[92vw] sm:w-[600px] h-[80vh]' : 'w-[92vw] sm:w-[420px] h-[520px]'}
+          className={`chat-dock-panel soc-card flex flex-col shadow-2xl overflow-hidden
+            ${isExpanded ? 'w-[calc(100vw-24px)] sm:w-[600px] h-[80dvh]' : 'w-[calc(100vw-24px)] sm:w-[420px] h-[520px]'}
           `}
         >
           {/* Header */}
@@ -136,7 +133,7 @@ export const FloatingChatWidget = () => {
                 </h4>
                 <p className="text-[10px] text-cyan-400/90 font-mono flex items-center gap-1">
                   <Sparkles className="w-2.5 h-2.5" />
-                  <span>Google Gemini 3.5 Flash</span>
+                  <span>Gemini</span>
                 </p>
               </div>
             </div>
@@ -206,8 +203,8 @@ export const FloatingChatWidget = () => {
 
             {loading && (
               <div className="flex items-center gap-2 text-slate-400 text-xs italic py-2">
-                <Bot className="w-4 h-4 text-cyan-400 animate-spin" />
-                <span>AI Assistant is analyzing query against model weights...</span>
+                <Bot className="w-4 h-4 text-cyan-400" />
+                <span>Waiting for the assistant…</span>
               </div>
             )}
 
@@ -243,6 +240,8 @@ export const FloatingChatWidget = () => {
           <form onSubmit={(e) => { e.preventDefault(); handleSend(); }} className="p-3 bg-[#080d19] border-t border-slate-800 flex gap-2">
             <input
               type="text"
+              aria-label="Investigation question"
+              maxLength={3000}
               placeholder="Ask about GNN analysis, XAI, or threats..."
               value={input}
               onChange={(e) => setInput(e.target.value)}
@@ -251,6 +250,7 @@ export const FloatingChatWidget = () => {
             />
             <button
               type="submit"
+              aria-label="Send question"
               disabled={loading || !input.trim()}
               className="px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs flex items-center justify-center transition-all disabled:opacity-40"
             >
