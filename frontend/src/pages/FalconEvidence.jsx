@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, ExternalLink, Radio, RefreshCw, Search, Shield } from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
 import hybridAnalysisService from '../services/hybridAnalysisService';
@@ -24,6 +24,8 @@ export default function FalconEvidence({ onResult }) {
   // Hybrid Analysis State
   const [haStatus, setHaStatus] = useState(null);
   const [haFeed, setHaFeed] = useState([]);
+  const [feedFetchedAt, setFeedFetchedAt] = useState(null);
+  const feedRequestPending = useRef(false);
   const [haLoading, setHaLoading] = useState(false);
   const [haError, setHaError] = useState(null);
   const [hashInput, setHashInput] = useState(() => params.get('hash') || '');
@@ -33,31 +35,45 @@ export default function FalconEvidence({ onResult }) {
   const [feedSearch, setFeedSearch] = useState('');
   const [feedFilter, setFeedFilter] = useState('ALL');
 
-  // Fetch Hybrid Analysis status & initial feed when switching modes
-  const fetchHybridAnalysisData = async () => {
+  const fetchFeed = useCallback(async () => {
+    if (feedRequestPending.current) return;
+    feedRequestPending.current = true;
     setHaLoading(true);
     setHaError(null);
     try {
-      const [statusRes, feedRes] = await Promise.all([
-        hybridAnalysisService.getStatus(),
-        hybridAnalysisService.getFeed(30)
-      ]);
-      setHaStatus(statusRes);
-      setHaFeed(feedRes.data || []);
-      if (feedRes.status === 'error') setHaError(feedRes.message || 'The provider feed is unavailable.');
+      const result = await hybridAnalysisService.getFeed(30);
+      if (result.status !== 'success' || !Array.isArray(result.data) || !Number.isFinite(Date.parse(result.fetched_at))) {
+        throw new Error(result.message || 'The provider feed is unavailable.');
+      }
+      setHaFeed(result.data);
+      setFeedFetchedAt(result.fetched_at);
     } catch (err) {
-      console.error('Failed to fetch Hybrid Analysis intelligence:', err);
-      setHaError(err.message || 'Unable to connect to Hybrid Analysis API service.');
+      setHaFeed([]);
+      setFeedFetchedAt(null);
+      setHaError(err.message || 'Unable to connect to Hybrid Analysis.');
     } finally {
+      feedRequestPending.current = false;
       setHaLoading(false);
     }
-  };
+  }, []);
+
+  const fetchStatus = useCallback(async () => {
+    try {
+      setHaStatus(await hybridAnalysisService.getStatus());
+    } catch {
+      setHaStatus(null);
+    }
+  }, []);
 
   useEffect(() => {
-    if (isOnline) {
-      fetchHybridAnalysisData();
-    }
-  }, [isOnline]);
+    if (!isOnline) return;
+    fetchStatus();
+    fetchFeed();
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') fetchFeed();
+    }, 60_000);
+    return () => window.clearInterval(interval);
+  }, [isOnline, fetchFeed, fetchStatus]);
 
   const handleLookupHash = async (targetHash) => {
     const query = (targetHash || hashInput).trim();
@@ -123,8 +139,11 @@ export default function FalconEvidence({ onResult }) {
 
               <div className="flex items-center gap-2">
                 <button
-                  onClick={fetchHybridAnalysisData}
-                  disabled={haLoading}
+                  onClick={() => {
+                    fetchStatus();
+                    fetchFeed();
+                  }}
+                  disabled={!isOnline || haLoading}
                   className="soc-btn-secondary px-3 py-1.5 text-xs font-mono flex items-center gap-1.5"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${haLoading ? 'animate-spin text-cyan-400' : ''}`} />
@@ -294,7 +313,7 @@ export default function FalconEvidence({ onResult }) {
           <div className="soc-card p-6 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-3 border-b border-slate-800">
               <div className="flex items-center gap-2">
-                <Radio className="w-4 h-4 text-rose-400 animate-pulse" />
+                <Radio className="w-4 h-4 text-rose-400" />
                 <h3 className="text-sm font-bold font-mono text-slate-100">
                   Live Global Detonations Feed (CrowdStrike Multi-Sandbox)
                 </h3>
@@ -335,25 +354,37 @@ export default function FalconEvidence({ onResult }) {
               </div>
             </div>
 
-            {haLoading && haFeed.length === 0 ? (
+            {isOnline && feedFetchedAt && (
+              <p className="text-xs font-mono text-slate-400">
+                Hybrid Analysis · Last fetched <time dateTime={feedFetchedAt}>{new Date(feedFetchedAt).toLocaleTimeString()}</time>
+                {' · Refreshes every minute while this tab is visible'}
+              </p>
+            )}
+
+            {!isOnline ? (
+              <p className="text-xs font-mono text-slate-400">Connect to the CyberXAI backend to load the feed.</p>
+            ) : !feedFetchedAt && !haError ? (
               <LoadingSpinner
-                message="Querying CrowdStrike Falcon Sandbox Live Feed..."
-                subtext="Connecting to https://www.hybrid-analysis.com/api/v2/feed/latest"
+                message="Fetching reports from Hybrid Analysis…"
               />
             ) : haError ? (
               <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs font-mono text-rose-300">
                 Failed to load live threat feed: {haError}
               </div>
+            ) : filteredFeed.length === 0 ? (
+              <p className="text-xs font-mono text-slate-400">
+                {haFeed.length ? 'No reports match your filters.' : 'Hybrid Analysis returned no recent reports.'}
+              </p>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left font-mono text-xs">
                   <thead>
                     <tr className="border-b border-slate-800 text-slate-500 text-[10px] uppercase">
                       <th className="pb-2.5">Score</th>
-                      <th className="pb-2.5">Artifact / Sample Name</th>
+                      <th className="pb-2.5">Artifact Name</th>
                       <th className="pb-2.5">Environment</th>
                       <th className="pb-2.5">AV Detect</th>
-                      <th className="pb-2.5">Detonated At</th>
+                      <th className="pb-2.5">Analysis Started</th>
                       <th className="pb-2.5 text-right">Actions</th>
                     </tr>
                   </thead>
@@ -361,7 +392,9 @@ export default function FalconEvidence({ onResult }) {
                     {filteredFeed.map((item) => {
                       const score = item.threat_score;
                       const scoreBadge =
-                        score >= 70
+                        !Number.isFinite(score)
+                          ? 'bg-slate-800 text-slate-400 border-slate-700'
+                          : score >= 70
                           ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
                           : score >= 30
                           ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
@@ -371,7 +404,7 @@ export default function FalconEvidence({ onResult }) {
                         <tr key={item.job_id || item.sha256} className="hover:bg-slate-900/50 transition-colors">
                           <td className="py-3">
                             <span className={`px-2 py-0.5 rounded text-[11px] font-bold border ${scoreBadge}`}>
-                              {score}/100
+                              {Number.isFinite(score) ? `${score}/100` : 'Unavailable'}
                             </span>
                           </td>
                           <td className="py-3 max-w-xs">
@@ -401,12 +434,14 @@ export default function FalconEvidence({ onResult }) {
                           </td>
                           <td className="py-3 text-right">
                             <div className="flex items-center justify-end gap-2">
-                              <button
-                                onClick={() => handleLookupHash(item.sha256)}
-                                className="px-2.5 py-1 rounded bg-slate-900 border border-slate-800 hover:border-cyan-500/50 text-[10px] text-cyan-300 hover:text-cyan-200 transition-colors"
-                              >
-                                Inspect
-                              </button>
+                              {item.sha256 && (
+                                <button
+                                  onClick={() => handleLookupHash(item.sha256)}
+                                  className="px-2.5 py-1 rounded bg-slate-900 border border-slate-800 hover:border-cyan-500/50 text-[10px] text-cyan-300 hover:text-cyan-200 transition-colors"
+                                >
+                                  Inspect
+                                </button>
+                              )}
                               {falconReportUrl(item.report_url) && (
                                 <a
                                   href={falconReportUrl(item.report_url)}

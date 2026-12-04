@@ -56,6 +56,9 @@ export default function InfrastructureGraph() {
   const shown = nodes.filter(node => !hidden.includes(node.type));
   const selected = shown.find(node => node.selected);
   const selectedId = selected?.id;
+  const dnsSource = graph?.edges.find(edge => edge.target === selectedId && edge.label === 'A_RECORD')?.source;
+  const resolvedHostname = nodes.find(node => node.id === dnsSource)?.data.label;
+  const graphTarget = nodes.find(node => node.type === 'urlNode')?.data.label;
   const edges = useMemo(() => {
     if (!graph) return [];
     const shownIds = new Set(graph.nodes.filter(node => !hidden.includes(node.type)).map(node => node.id));
@@ -147,6 +150,12 @@ export default function InfrastructureGraph() {
             <h3>{selected ? 'Entity details' : 'Investigation context'}</h3>
             {selected ? <dl className="infrastructure-entity-details" key={selected.id}>{Object.entries(selected.data || {}).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{String(value ?? '—')}</dd></div>)}</dl> :
               <p className="workspace-muted">Select a node to inspect its attributes and highlight its relationships.</p>}
+            {selected?.type === 'ipNode' && resolvedHostname && resolvedHostname !== selected.data.label && (
+              <>
+                <p className="workspace-muted">DNS resolved <strong>{resolvedHostname}</strong> to this address. Shared hosting and CDN servers can return “unknown domain” when a request uses the IP address alone.</p>
+                {graphTarget && <dl className="infrastructure-entity-details"><div><dt>Website URL</dt><dd>{graphTarget}</dd></div></dl>}
+              </>
+            )}
             <h3 className="infrastructure-model">Model output</h3>
             <p className="workspace-muted">{graph.meta?.model_name || graph.meta?.gnnModel || 'Model source unavailable'}</p>
             <p className="technical">{graph.meta?.verdict || 'Unavailable'} {graph.meta?.confidence == null ? '' : (graph.meta.confidence * 100).toFixed(1) + '%'}</p>

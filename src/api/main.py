@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Optional, List, Dict, Any
 
 from anyio import CancelScope, create_task_group, fail_after, to_thread
-from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -1748,14 +1748,16 @@ def get_hybrid_analysis_status(request: Request):
 
 @app.get("/api/hybrid-analysis/feed")
 @app.get("/api/hybrid-analysis/feed/")
-def get_hybrid_analysis_feed(limit: int = Query(25, ge=1, le=100)):
-    """Fetches real-time live threat detonations and malware feed from Hybrid Analysis."""
+def get_hybrid_analysis_feed(response: Response, limit: int = Query(25, ge=1, le=100)):
+    """Fetch recent sandbox reports from Hybrid Analysis."""
+    response.headers["Cache-Control"] = "no-store"
     try:
         from url_pipeline.hybrid_analysis_client import client as ha_client
         feed = ha_client.get_live_threat_feed(limit=limit)
         return {
             "status": "success",
             "count": len(feed),
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
             "data": feed
         }
     except Exception as e:

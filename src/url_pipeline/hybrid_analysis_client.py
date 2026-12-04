@@ -93,7 +93,7 @@ class HybridAnalysisClient:
     def get_live_threat_feed(self, limit: int = 30) -> List[Dict[str, Any]]:
         """Retrieve recent detonations from the global live sandbox feed."""
         data = self._get("feed/latest", timeout=20)
-        items = data.get("data", []) if isinstance(data, dict) else data
+        items = data.get("data") if isinstance(data, dict) and data.get("status") == "ok" else data
         if not isinstance(items, list):
             raise ValueError("Unexpected Falcon feed format")
         results = []
