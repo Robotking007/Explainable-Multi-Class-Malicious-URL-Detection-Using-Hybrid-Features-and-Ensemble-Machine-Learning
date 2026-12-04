@@ -82,7 +82,7 @@ def featurize_url(url: str, vectorizer, selected_cols) -> pd.DataFrame:
     return pd.DataFrame([row])[selected_cols]
 
 
-def predict_url(url: str, top_n: int = 8) -> dict:
+def predict_url(url: str, top_n: int = 8, *, scores_only: bool = False) -> dict:
     """Structured, JSON-serializable version of the explanation, for reuse by
     the API server (src/api/main.py) as well as the CLI below."""
     voting, scaler, le, vectorizer, selected_cols, explainer, explanation_model_note = load_artifacts()
@@ -94,6 +94,8 @@ def predict_url(url: str, top_n: int = 8) -> dict:
     pred_class = str(le.inverse_transform([pred_idx])[0])
     confidence = float(proba[pred_idx])
     probabilities = {str(c): float(p) for c, p in zip(le.classes_, proba)}
+    if scores_only:
+        return {"predicted_class": pred_class, "confidence": confidence, "probabilities": probabilities}
 
     shap_values = explainer.shap_values(X_scaled, check_additivity=False)
 

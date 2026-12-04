@@ -4,10 +4,27 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useScans } from '../context/ScanContext';
 import { Busy, EmptyPanel, ErrorNotice, WorkspaceHeading, displayTime } from '../components/workspace/WorkspaceUI';
+import FalconUrlReports from '../components/workspace/FalconUrlReports';
+import CloudFileAnalysis from '../components/workspace/CloudFileAnalysis';
 import api, { urlAnalysisTimeout } from '../services/api';
 import { webUrl } from '../utils/webUrl';
 
-const MODELS = [['auto', 'Automatic'], ['dl', 'HybridURLNet'], ['gnn', 'URLInfraGNN'], ['ensemble', 'Soft-voting ensemble']];
+const METHODS = [['auto', 'Automatic'], ['dl', 'HybridURLNet'], ['gnn', 'URLInfraGNN'], ['ensemble', 'Soft-voting ensemble'],
+  ['falcon', 'CrowdStrike Falcon Sandbox'], ['abuse', 'abuse.ch Threat Intelligence'], ['metadefender', 'MetaDefender Cloud']];
+const LOOKUPS = {
+  falcon: {
+    endpoint: '/api/dynamic-analysis/reports', action: 'Find Falcon reports', title: 'Falcon Sandbox reports',
+    note: 'Falcon looks up existing reports using the URL without query parameters or fragments.',
+  },
+  abuse: {
+    endpoint: '/api/url/reputation', action: 'Check URL reputation', title: 'abuse.ch URL reputation',
+    note: 'Checks for an exact malware URL match. URL query parameters stay on the CyberXAI server.',
+  },
+  metadefender: {
+    endpoint: '/api/metadefender/url', action: 'Check MetaDefender reputation', title: 'MetaDefender Cloud reputation',
+    note: 'MetaDefender Cloud receives the URL without query parameters or fragments.',
+  },
+};
 const MODEL_NAMES = { deep_learning: 'HybridURLNet', gnn: 'URLInfraGNN', ensemble: 'Soft-voting ensemble' };
 const CLOSE_SCORE_MARGIN = 5;
 const ACTIONS = {
@@ -20,31 +37,51 @@ const ACTIONS = {
 export default function ThreatAnalyzer({ fixedModel, embedded = false, onResult }) {
   const [params] = useSearchParams();
   const { user } = useAuth();
-  const { addScan } = useScans();
+  const { addScan, refreshHistory } = useScans();
   const [value, setValue] = useState(params.get('url') || params.get('query') || '');
-  const [model, setModel] = useState(user.preferences?.default_model || 'auto');
+  const [model, setModel] = useState(() => {
+    const method = params.get('method');
+    return Object.hasOwn(LOOKUPS, method) ? method : user.preferences?.default_model || 'auto';
+  });
   const [result, setResult] = useState(null);
   const [target, setTarget] = useState('');
   const [redacted, setRedacted] = useState(false);
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState('');
+  const lookup = !fixedModel && Object.hasOwn(LOOKUPS, model) ? LOOKUPS[model] : null;
   const request = useRef(null);
   useEffect(() => () => request.current?.abort(), []);
 
-  async function submit(event) {
+  async function submit(event, useLocalModel = false) {
     event.preventDefault();
     setError(null);
     setNotice('');
+    setResult(null);
     let url;
     try { url = webUrl(value); }
-    catch { setError('Enter an HTTP or HTTPS URL without embedded credentials.'); return; }
+    catch (failure) { setError(failure.message); return; }
     const abort = new AbortController();
     request.current = abort;
-    setResult(null);
     setLoading(true);
     try {
-      const requested = fixedModel || model;
+      if (lookup && !useLocalModel) {
+        const { data, headers } = await api.post(lookup.endpoint, { url }, { signal: abort.signal });
+        if (abort.signal.aborted) return;
+        const investigationId = headers['x-investigation-id'];
+        const validResult = data?.status === 'success' ? !!investigationId : data?.status === 'no_matches';
+        if (!validResult || (model === 'falcon' && !Array.isArray(data.reports)) ||
+            (model === 'metadefender' && !Array.isArray(data.sources))) {
+          throw new Error('The API did not return a verified lookup result.');
+        }
+        setResult({ ...data, scan_id: investigationId, lookup: model });
+        if (investigationId) {
+          refreshHistory();
+          onResult?.();
+        }
+        return;
+      }
+      const requested = useLocalModel ? 'auto' : fixedModel || model;
       const { data, headers } = await api.post('/api/url/predict', { url, model_type: requested }, { signal: abort.signal, timeout: urlAnalysisTimeout(requested) });
       if (abort.signal.aborted) return;
       if (!data?.scan_id || headers['x-investigation-id'] !== data.scan_id || !data.model_type) {
@@ -66,9 +103,13 @@ export default function ThreatAnalyzer({ fixedModel, embedded = false, onResult 
     }
   }
 
-  const label = result?.classification || result?.predicted_class;
-  const score = result?.confidence;
-  const risk = result?.risk_level;
+  const label = result?.predicted_class || result?.classification;
+  const score = result?.model_confidence ?? result?.confidence;
+  const intelligenceMatch = result?.threat_intelligence === 'matched';
+  const unresolved = result?.classification === 'unresolved';
+  const comparison = result?.model_comparison;
+  const modelsDisagree = comparison && comparison.classification !== label;
+  const risk = intelligenceMatch || unresolved || result?.dns_status === 'unavailable' ? null : result?.risk_level;
   const actionsParam = result ? '?url=' + encodeURIComponent(target) + '&scan=' + encodeURIComponent(result.scan_id) : '';
   const probabilities = Object.entries(result?.probabilities || {})
     .filter(([, probability]) => Number.isFinite(probability) && probability >= 0 && probability <= 1)
@@ -79,9 +120,16 @@ export default function ThreatAnalyzer({ fixedModel, embedded = false, onResult 
   const modelName = result?.model_name || MODEL_NAMES[result?.model_type] || result?.model_type || 'Unavailable';
   const attention = result?.model_type === 'gnn';
   const features = (attention ? result?.graph_attributions : result?.top_features) || [];
+  if (!embedded && params.get('mode') === 'file') {
+    return <>
+      <WorkspaceHeading label="Threat Analyzer" title="File analysis"
+        actions={<Link className="soc-btn-secondary" to="/threat-analyzer"><Globe2 size={16} />Analyze a URL</Link>} />
+      <CloudFileAnalysis scanId={params.get('scan')} />
+    </>;
+  }
   return <>
     {!embedded && <WorkspaceHeading label="URL intelligence" title="Threat Analyzer" description="Classify a URL and review the model evidence behind its verdict."
-      actions={<Link className="soc-btn-secondary" to="/malware/memory"><Fingerprint size={16} />Investigate a file</Link>} />}
+      actions={<Link className="soc-btn-secondary" to="/threat-analyzer?mode=file"><Fingerprint size={16} />Analyze a file</Link>} />}
     <div className="analyzer-workbench">
     <section className="workspace-panel analyzer-input">
       <h2>URL classification</h2>
@@ -89,23 +137,60 @@ export default function ThreatAnalyzer({ fixedModel, embedded = false, onResult 
         <label>Target URL<input className="soc-input technical" value={value} onChange={event => setValue(event.target.value)}
           inputMode="url" spellCheck={false} onBlur={event => { event.currentTarget.scrollLeft = 0; }}
           placeholder="https://example.com" required maxLength={4096} disabled={loading} /></label>
-        {!fixedModel && <label>Inference model<select className="soc-input" value={model} onChange={event => setModel(event.target.value)} disabled={loading}>
-          {MODELS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label>}
-        <button className="soc-btn-primary" disabled={loading}><ScanLine size={16} />{loading ? 'Analyzing…' : 'Analyze URL'}</button>
+        {!fixedModel && <label>Analysis method<select className="soc-input" value={model} onChange={event => setModel(event.target.value)} disabled={loading}>
+          {METHODS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label>}
+        <button className="soc-btn-primary" disabled={loading}><ScanLine size={16} />{loading ? (lookup ? 'Looking up…' : 'Analyzing…') : lookup?.action || 'Analyze URL'}</button>
         {loading && <button type="button" className="soc-btn-secondary" onClick={() => {
           request.current?.abort(); setNotice('Stopped waiting for this request. The server may finish an investigation already in progress.');
         }}><StopCircle size={16} />Cancel request</button>}
       </form>
+      {lookup && <p className="workspace-muted">{lookup.note}</p>}
       <ErrorNotice error={error} />
       <p className="analyzer-feedback workspace-muted" role="status">{notice}</p>
     </section>
     <div className="analyzer-output" aria-busy={loading}>
-    <span className="sr-only" role="status">{result && `Model prediction: ${label || 'Unavailable'}${score == null ? '' : `, ${(score * 100).toFixed(1)}% model score`}.${closePrediction ? ' Close scores. Review recommended.' : ''}`}</span>
-    {loading ? <div className="investigation-stage"><Busy text="Waiting for the selected model" /></div> : result ? <>
+    <span className="sr-only" role="status">{result && !result.lookup && !unresolved && `${intelligenceMatch ? 'Threat intelligence matched. Final classification: malware. ' : ''}Model prediction: ${label || 'Unavailable'}${score == null ? '' : `, ${(score * 100).toFixed(1)}% model score`}.${closePrediction ? ' Close scores. Review recommended.' : ''}`}</span>
+    {loading ? <div className="investigation-stage"><Busy text={lookup ? 'Looking up threat intelligence' : 'Waiting for the selected model'} /></div> :
+      result?.lookup === 'falcon' ? <FalconUrlReports result={result} investigationId={result.scan_id} /> :
+      result?.lookup === 'metadefender' ? <section className="soc-card workspace-panel flagship-result">
+        <div className="workspace-panel-heading"><div><h2>MetaDefender Cloud reputation</h2>
+          <p className="technical break-all">{result.url}</p></div></div>
+        <p className="workspace-muted" role="status">{result.status === 'no_matches' ? 'No reputation results were available for this URL.' :
+          `${result.detected_by} ${result.detected_by === 1 ? 'source flagged' : 'sources flagged'} this URL.`}</p>
+        {result.sources.length > 0 && <div className="workspace-table-wrap" tabIndex={0} role="region" aria-label="MetaDefender assessments">
+          <table className="workspace-table"><thead><tr><th>Source</th><th>Assessment</th></tr></thead>
+            <tbody>{result.sources.map((item, index) => <tr key={item.provider + index}>
+              <td>{item.provider}</td><td>{item.assessment.replaceAll('_', ' ')}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>}
+        {result.scan_id && <Link className="workspace-inline-link" to={'/scan-history?scan=' + encodeURIComponent(result.scan_id)}>
+          Open saved evidence <ArrowRight size={15} /></Link>}
+      </section> :
+      result?.lookup === 'abuse' ? <section className="soc-card workspace-panel flagship-result">
+        <div className="workspace-panel-heading"><div><h2>abuse.ch URL reputation</h2>
+          <p className="technical break-all">{result.url}</p></div>
+          {intelligenceMatch && <span className="classification-chip malware">Malware</span>}
+        </div>
+        <p className="workspace-muted" role="status">{intelligenceMatch
+          ? 'This exact URL has been reported for malware distribution.'
+          : 'No exact malware URL match was found. Verify the destination independently before relying on it.'}</p>
+        {result.scan_id && <Link className="workspace-inline-link" to={'/scan-history?scan=' + encodeURIComponent(result.scan_id)}>
+          Open saved evidence <ArrowRight size={15} /></Link>}
+      </section> : unresolved ? <ErrorNotice error="DNS could not resolve this hostname." /> : result ? <>
+      {intelligenceMatch && <section className="workspace-panel soc-card">
+        <div className="workspace-panel-heading"><div><h2>Threat intelligence match</h2>
+          <p>This exact URL has been reported for malware distribution.</p></div>
+          <span className="classification-chip malware">Malware</span></div>
+      </section>}
       <div className="analyzer-verdict">
         <section className="workspace-panel"><div className="workspace-panel-heading"><div><h2>Model prediction</h2><p className="technical break-all">{target}</p></div><ShieldAlert size={20} /></div>
           <div className="verdict-line"><span className={'classification-chip ' + String(label).toLowerCase()}>{label || 'Unavailable'}</span>
             <strong>{score == null ? '—' : (score * 100).toFixed(1) + '%'}</strong><span className="confidence-label">model score</span></div>
+          {modelsDisagree && <div className="verdict-uncertainty" role="status">
+            <strong>Models disagree · review recommended</strong>
+            <p>{comparison.model_name} predicted {comparison.classification} ({(comparison.confidence * 100).toFixed(1)}%).</p>
+          </div>}
           {closePrediction && <div className="verdict-uncertainty">
             <strong>Close scores · review recommended</strong>
             <p>{first[0]} ({(first[1] * 100).toFixed(1)}%) and {second[0]} ({(second[1] * 100).toFixed(1)}%) are {margin.toFixed(1)} percentage points apart.</p>
@@ -117,7 +202,10 @@ export default function ThreatAnalyzer({ fixedModel, embedded = false, onResult 
             {result.risk_score != null && <div><dt>Risk score</dt><dd>{result.risk_score}</dd></div>}
             <div className="verdict-id"><dt>Investigation ID</dt><dd className="technical">{result.scan_id}</dd></div>
           </dl>
-          <p className="workspace-muted">Verify the destination independently before treating a model prediction as a security decision.</p>
+          <p className="workspace-muted">{result.dns_status === 'unavailable' && 'DNS could not be checked. '}
+            {result.threat_intelligence === 'no_match' ? 'This URL had no exact threat intelligence match. ' :
+            result.threat_intelligence === 'unavailable' ? 'An external threat intelligence check was unavailable for this URL. ' : ''}
+            Verify the destination independently before treating a model prediction as a security decision.</p>
           <div className="workspace-actions">
             <Link className="soc-btn-primary" to={'/scan-history?scan=' + encodeURIComponent(result.scan_id)}><FileChartColumn size={15} />Evidence and reports</Link>
             <button className="soc-btn-secondary" onClick={async () => {
@@ -151,12 +239,19 @@ export default function ThreatAnalyzer({ fixedModel, embedded = false, onResult 
           </div>
         </section>
         <section className="workspace-panel"><div className="workspace-panel-heading"><h2>Recommended action</h2></div>
-          <p className="workspace-muted">{closePrediction ? 'Review the model evidence, compare another model, or check an independent source before acting.' :
+          <p className="workspace-muted">{intelligenceMatch ? ACTIONS.malware :
+            modelsDisagree || closePrediction ? 'Verify the exact URL through an independent source before acting.' :
             ACTIONS[label?.toLowerCase()] || 'Review the investigation evidence before acting.'}</p>
           <Link className="workspace-inline-link" to={'/dynamic-analysis' + actionsParam}>Open dynamic inspection <ArrowRight size={15} /></Link>
         </section>
       </div>
-    </> : <div className="investigation-stage"><EmptyPanel icon={Globe2} title="Awaiting a URL verdict" text="The classification, confidence and model evidence will appear here." /></div>}
+    </> : !error && <div className="investigation-stage"><EmptyPanel icon={Globe2}
+      title={lookup?.title || 'Awaiting a URL verdict'}
+      text={lookup ? undefined : 'The classification, confidence and model evidence will appear here.'} /></div>}
+      {result?.lookup && !loading && <button type="button" className="soc-btn-secondary" onClick={event => {
+        setModel('auto');
+        submit(event, true);
+      }}>Run local URL classification</button>}
     </div>
     </div>
   </>;

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowUpRight, FileCode, FileScan, GitBranch, LockKeyhole, Monitor, ScanLine } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Busy, EmptyPanel, ErrorNotice, WorkspaceHeading } from '../components/workspace/WorkspaceUI';
+import FalconUrlReports from '../components/workspace/FalconUrlReports';
 import api from '../services/api';
 import { useBackend } from '../context/BackendContext';
 import { webUrl } from '../utils/webUrl';
@@ -225,18 +226,7 @@ export default function DynamicAnalysis() {
       <ErrorNotice error={error} />
     </section>
     {busy ? <section className="soc-card workspace-panel"><Busy text="Retrieving evidence" /></section> : result?.provider ? (
-      <section className="soc-card workspace-panel flagship-result">
-        <div className="workspace-panel-heading"><div><h2>Falcon Sandbox reports</h2><p className="technical break-all">{result.url}</p></div><FileScan size={18} /></div>
-        {result.reports.length ? <div className="workspace-table-wrap" tabIndex={0} role="region" aria-label="Falcon Sandbox reports">
-          <table className="workspace-table"><thead><tr><th>Recorded</th><th>Environment</th><th>Verdict</th><th>Score</th><th>Report</th></tr></thead>
-            <tbody>{result.reports.map((item, index) => <tr key={item.job_id || item.sha256 + index}>
-              <td>{item.analysis_start_time || 'Unavailable'}</td><td>{item.environment_description || 'Unavailable'}</td>
-              <td>{item.verdict || 'Unavailable'}</td><td>{item.threat_score ?? 'Unavailable'}</td>
-              <td><a className="workspace-inline-link" href={'https://www.hybrid-analysis.com/sample/' + encodeURIComponent(item.sha256)} target="_blank" rel="noreferrer">Open in Falcon <ArrowUpRight size={14} /></a></td>
-            </tr>)}</tbody></table>
-        </div> : <p className="workspace-muted" role="status">Falcon Sandbox returned no existing reports for this URL.</p>}
-        {id && <Link className="workspace-inline-link" to={'/scan-history?scan=' + encodeURIComponent(id)}>Open saved evidence <ArrowUpRight size={15} /></Link>}
-      </section>
+      <FalconUrlReports result={result} investigationId={id} />
     ) : result ? <>
       <LivePreview url={result.url} enabled={available} />
       <div className="workspace-overview-grid flagship-result">

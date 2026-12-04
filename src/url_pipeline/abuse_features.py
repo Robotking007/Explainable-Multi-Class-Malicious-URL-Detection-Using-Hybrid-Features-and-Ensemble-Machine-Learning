@@ -59,6 +59,15 @@ def _norm_url(raw: str) -> str:
     return s.lower().rstrip("/")
 
 
+def exact_indicator_url(raw: str) -> str | None:
+    try:
+        parsed = urlparse(str(raw).strip().strip("'"))
+        if parsed.scheme in {"http", "https"} and parsed.hostname and parsed.username is None and parsed.password is None:
+            return parsed._replace(netloc=parsed.netloc.lower(), path=parsed.path or "/", fragment="").geturl()
+    except ValueError:
+        pass
+    return None
+
 
 class AbuseThreatIntelIndex:
     """Singleton index holding parsed Abuse.ch ThreatFox & URLhaus indicators."""
@@ -75,6 +84,7 @@ class AbuseThreatIntelIndex:
         self.uh_urls: Set[str] = set()
         self.uh_domains: Set[str] = set()
         self.uh_online_urls: Set[str] = set()
+        self.exact_urls: Set[str] = set()
 
         self.tld_counts: Counter = Counter()
         self.total_iocs = 0
@@ -108,6 +118,8 @@ class AbuseThreatIntelIndex:
 
                     if ioc_type == "url":
                         self.tf_urls.add(ioc_val)
+                        if exact_url := exact_indicator_url(row[2]):
+                            self.exact_urls.add(exact_url)
                     elif ioc_type == "domain":
                         if reg_domain not in SHARED_HOSTING_DOMAINS:
                             self.tf_domains.add(ioc_val)
@@ -143,6 +155,8 @@ class AbuseThreatIntelIndex:
                     status = row[3].strip().lower()
 
                     self.uh_urls.add(url_norm)
+                    if exact_url := exact_indicator_url(raw_url):
+                        self.exact_urls.add(exact_url)
                     if status == "online":
                         self.uh_online_urls.add(url_norm)
 

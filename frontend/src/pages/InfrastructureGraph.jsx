@@ -91,6 +91,8 @@ export default function InfrastructureGraph() {
   async function load(event) {
     event.preventDefault();
     setError(null);
+    setNodes([]);
+    setGraph(null);
     let url;
     try { url = webUrl(target); }
     catch { setError('Enter an HTTP or HTTPS URL or domain.'); return; }
@@ -164,7 +166,7 @@ export default function InfrastructureGraph() {
               <div className="infrastructure-attention" key={index}><span>{item.node}</span><strong>{Number(item.attention_weight).toFixed(3)}</strong></div>)}
           </aside>
         </div>
-      </section> : <div className="investigation-stage graph-stage"><EmptyPanel icon={GitFork} title="Awaiting infrastructure evidence" text="Build a graph to inspect the host and its observed network relationships." /></div>}
+      </section> : !error && <div className="investigation-stage graph-stage"><EmptyPanel icon={GitFork} title="Awaiting infrastructure evidence" text="Build a graph to inspect the host and its observed network relationships." /></div>}
     </div>
   </>;
 }

@@ -29,6 +29,7 @@ export default function URLIntelligence() {
     event.preventDefault();
     setError(null);
     setMessage('');
+    setResult(null);
     let target;
     try { target = webUrl(url); }
     catch { setError('Enter an HTTP or HTTPS URL or domain.'); return; }

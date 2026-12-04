@@ -45,6 +45,8 @@ export default function ExplainableAI() {
   async function explain(event) {
     event.preventDefault();
     setError(null);
+    setExplanation(null);
+    setId(null);
     setSelected(null);
     setPreview(null);
     let url;
@@ -144,7 +146,7 @@ export default function ExplainableAI() {
             <span>{label}</span><meter min="0" max="1" value={value} aria-label={label + ' probability'} /><strong>{(value * 100).toFixed(1)}%</strong></div>)}</div>}
         </section>
       </aside>
-    </div> : <div className="investigation-stage"><EmptyPanel icon={BrainCircuit} title="Awaiting attribution evidence" text="Submit a URL or reopen a saved investigation to inspect its explanation." /></div>}
+    </div> : !error && <div className="investigation-stage"><EmptyPanel icon={BrainCircuit} title="Awaiting attribution evidence" text="Submit a URL or reopen a saved investigation to inspect its explanation." /></div>}
     </div>
   </>;
 }

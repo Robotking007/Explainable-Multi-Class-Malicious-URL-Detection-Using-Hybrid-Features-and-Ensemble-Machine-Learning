@@ -14,7 +14,7 @@ const NotificationsDrawer = lazy(() => import('../layout/NotificationsDrawer'));
 const FloatingChatWidget = lazy(() => import('../chatbot/FloatingChatWidget'));
 
 const routeInputs = {
-  '/threat-analyzer': ['url', 'query'],
+  '/threat-analyzer': ['url', 'query', 'method', 'mode', 'scan'],
   '/url-intelligence': ['url', 'scan'],
   '/infrastructure-graph': ['url', 'scan'],
   '/dynamic-analysis': ['url', 'query', 'scan'],

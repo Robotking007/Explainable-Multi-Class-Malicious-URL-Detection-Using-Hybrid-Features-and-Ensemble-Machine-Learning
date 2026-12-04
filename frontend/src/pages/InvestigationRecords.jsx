@@ -8,15 +8,15 @@ import api from '../services/api';
 import { downloadFile, useResource } from '../services/workspace';
 
 const SCAN_LABELS = {
-  url: 'URL classification', dynamic: 'Dynamic analysis', graph: 'Infrastructure graph', intelligence: 'Host intelligence',
-  explainability: 'Explainability', file: 'File identification', memory_sample: 'Memory forensics', static_sample: 'Static PE sample', api_sequence: 'API sequence', sandbox_lookup: 'Falcon hash lookup',
+  url: 'URL classification', reputation: 'URL reputation lookup', dynamic: 'Dynamic analysis', graph: 'Infrastructure graph', intelligence: 'Host intelligence',
+  explainability: 'Explainability', file: 'File identification', cloud_file: 'MetaDefender file scan', memory_sample: 'Memory forensics', static_sample: 'Static PE sample', api_sequence: 'API sequence', sandbox_lookup: 'Falcon hash lookup',
 };
 const REPORT_OPTIONS = {
   url: 'URL investigation', dynamic: 'Dynamic analysis', malware: 'Malware investigation',
   explainability: 'Explainable AI', activity: 'User activity', combined: 'Combined investigation', evidence: 'Investigation evidence',
 };
-const scanRoutes = { url: '/threat-analyzer', graph: '/infrastructure-graph', dynamic: '/dynamic-analysis', intelligence: '/url-intelligence', explainability: '/explainable-ai' };
-const reportKind = kind => ['file', 'memory_sample', 'static_sample', 'api_sequence', 'sandbox_lookup'].includes(kind) ? 'malware' :
+const scanRoutes = { url: '/threat-analyzer', reputation: '/threat-analyzer', graph: '/infrastructure-graph', dynamic: '/dynamic-analysis', intelligence: '/url-intelligence', explainability: '/explainable-ai' };
+const reportKind = kind => ['file', 'cloud_file', 'memory_sample', 'static_sample', 'api_sequence', 'sandbox_lookup'].includes(kind) ? 'malware' :
   ['url', 'dynamic', 'explainability'].includes(kind) ? kind : 'evidence';
 
 function ScanStatus({ item }) {
@@ -71,6 +71,9 @@ function RecordPanel({ id, onClose, onRefresh }) {
         <div><dt>Recorded</dt><dd>{displayTime(data.timestamp)}</dd></div>
         <div><dt>Model</dt><dd>{data.model_type || '—'}</dd></div>
         <div><dt>Confidence</dt><dd>{data.confidence == null ? '—' : (data.confidence * 100).toFixed(1) + '%'}</dd></div>
+        {data.evidence?.threat_intelligence === 'matched' && <div><dt>Verdict basis</dt><dd>Exact threat intelligence match</dd></div>}
+        {data.evidence?.model_comparison && data.evidence.model_comparison.classification !== data.classification &&
+          <div><dt>Model review</dt><dd>Models disagree · review recommended</dd></div>}
       </dl>
       <div className="workspace-actions">
         <button className="soc-btn-primary" disabled={busy} onClick={() => makeReport('pdf')}><Download size={15} /> PDF report</button>
@@ -78,7 +81,9 @@ function RecordPanel({ id, onClose, onRefresh }) {
         {['url', 'file'].includes(data.kind) && <button className="soc-btn-secondary" disabled={busy} onClick={() => makeReport('pdf', 'combined')}><Files size={15} /> Combined report</button>}
         {data.kind === 'url' && <button className="soc-btn-secondary" disabled={busy} onClick={() => makeReport('pdf', 'explainability')}>Attribution report</button>}
         {data.kind === 'url' && <Link className="soc-btn-secondary" to={'/explainable-ai?scan=' + encodeURIComponent(id)}>Explain this scan</Link>}
-        {data.url && scanRoutes[data.kind] && <Link className="soc-btn-secondary" to={scanRoutes[data.kind] + '?url=' + encodeURIComponent(data.url)}><RotateCcw size={15} /> Repeat analysis</Link>}
+        {data.kind === 'cloud_file' && <Link className="soc-btn-secondary" to={'/threat-analyzer?mode=file&scan=' + encodeURIComponent(id)}>Open file scan</Link>}
+        {data.url && scanRoutes[data.kind] && <Link className="soc-btn-secondary" to={scanRoutes[data.kind] + '?url=' + encodeURIComponent(data.url) +
+          (data.kind === 'reputation' ? '&method=' + (data.evidence?.provider === 'MetaDefender Cloud' ? 'metadefender' : 'abuse') : '')}><RotateCcw size={15} /> Repeat analysis</Link>}
         <button className="workspace-icon-button destructive" aria-label="Delete investigation" onClick={() => setConfirm(true)}><Trash2 size={17} /></button>
       </div>
       {confirm && <div className="workspace-confirm"><p>Delete this investigation and its reports?</p>
@@ -130,7 +135,7 @@ export function HistoryPage() {
           <option value="">All analysis types</option>{Object.entries(SCAN_LABELS).map(([kind, title]) => <option key={kind} value={kind}>{title}</option>)}
         </select>
         <select className="soc-input" aria-label="Threat class" value={filters.classification} onChange={event => update('classification', event.target.value)}>
-          <option value="">All threat classes</option>{['benign', 'phishing', 'malware', 'defacement'].map(label => <option key={label}>{label}</option>)}
+          <option value="">All threat classes</option>{['benign', 'phishing', 'malware', 'defacement', 'unresolved'].map(label => <option key={label}>{label}</option>)}
         </select>
         <select className="soc-input" aria-label="Sort records" value={filters.sort} onChange={event => update('sort', event.target.value)}>
           <option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="confidence">Confidence</option>

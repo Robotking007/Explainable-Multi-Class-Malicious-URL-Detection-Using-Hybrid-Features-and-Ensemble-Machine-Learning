@@ -29,6 +29,9 @@ ANALYSIS_ACTIONS = {
     "explain_url_endpoint": "explainability", "url_intelligence_endpoint": "intelligence",
     "graph_infrastructure_endpoint": "graph", "dynamic_analysis_start": "dynamic",
     "dynamic_analysis_reports": "dynamic",
+    "url_reputation_lookup": "reputation",
+    "metadefender_url_lookup": "reputation",
+    "metadefender_file_submit": "cloud_file",
     "analyze_malware_file": "file", "malware_sample": "memory_sample", "malware_static_sample": "static_sample",
     "lookup_hybrid_analysis_hash": "sandbox_lookup", "malware_api_sequence": "api_sequence",
 }
@@ -39,7 +42,7 @@ SCOPE_TITLES = {
     "deep_learning": "HybridURLNet", "gnn": "URLInfraGNN", "ensemble": "Voting Ensemble",
     "malware": "Malware URL",
 }
-MALWARE_TYPES = {"file", "sandbox_lookup", *MODULE_KINDS.values()}
+MALWARE_TYPES = {"file", "cloud_file", "sandbox_lookup", *MODULE_KINDS.values()}
 LABELS = {"benign", "phishing", "malware", "defacement"}
 REPORT_TYPES = {
     "url": "URL Investigation", "dynamic": "Dynamic Analysis", "malware": "Malware Investigation",
@@ -124,6 +127,8 @@ def save_analysis(user_id, kind, data, params, elapsed, parent_id):
     hash_only = kind == "file"
     meta = data.get("meta") or {}
     classification = None if hash_only else data.get("predicted_class") or data.get("classification") or data.get("prediction") or meta.get("verdict")
+    if kind == "url":
+        classification = data.get("classification") or classification
     scan_id = data.get("scan_id") or new_id()
     filename = data.get("filename")
     if isinstance(filename, str):
@@ -140,6 +145,7 @@ def save_analysis(user_id, kind, data, params, elapsed, parent_id):
             )
             if not same_url and not same_file:
                 raise HTTPException(400, "Related evidence must match the saved URL or file hash")
+        status = "hash_only" if hash_only else "pending" if kind == "cloud_file" else "completed"
         scan = Scan(
             id=scan_id, user_id=user_id, parent_id=parent_id, kind=kind,
             target=target if has_target else filename,
@@ -149,8 +155,8 @@ def save_analysis(user_id, kind, data, params, elapsed, parent_id):
             model=(str(data.get("model_type") or data.get("model_name") or data.get("model") or
                        meta.get("model_type") or meta.get("gnnModel") or "")[:120] or None) if not hash_only else None,
             model_version=(str(data.get("model_version") or "")[:120] or None),
-            status="hash_only" if hash_only else "completed",
-            duration_ms=round(elapsed * 1000), completed_at=utcnow(),
+            status=status,
+            duration_ms=round(elapsed * 1000), completed_at=None if status == "pending" else utcnow(),
         )
         db.add(scan)
         db.flush()

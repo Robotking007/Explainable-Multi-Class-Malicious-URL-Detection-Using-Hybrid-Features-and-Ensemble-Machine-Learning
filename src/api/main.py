@@ -46,6 +46,7 @@ from typing import Optional, List, Dict, Any
 from anyio import CancelScope, create_task_group, fail_after, to_thread
 from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
+from requests import HTTPError as ProviderHTTPError, RequestException
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -61,13 +62,16 @@ from malware_pipeline.explain import predict_sample, load_artifacts as load_malw
 from malware_pipeline.explain_static import predict_sample as predict_static_sample  # noqa: E402
 from url_pipeline.whois_features import get_whois_details_for_url  # noqa: E402
 from url_pipeline.asn_features import get_asn_features  # noqa: E402
+from url_pipeline.dns_status import hostname_dns_status  # noqa: E402
+from url_pipeline import metadefender_client  # noqa: E402
+from url_pipeline.url_reputation import FEATURE_LABELS, is_public_reputation_host, url_reputation  # noqa: E402
 from api.chatbot import ask_chatbot  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
-from .accounts import DEMO_WORKSPACE_ID, allowed_origins, flag, request_guard, router as account_router, workspace_identity
+from .accounts import DEMO_WORKSPACE_ID, allowed_origins, flag, rate_limit, request_guard, router as account_router, workspace_identity
 from .investigations import InvestigationRoute, owned_scan, redact_target, router as investigation_router
-from .store import AnalysisResult, Session, record_activity
+from .store import AnalysisResult, Session, record_activity, utcnow
 
 app = FastAPI(title="CyberXAI Detection API")
 app.router.route_class = InvestigationRoute
@@ -111,7 +115,7 @@ async def authorize_workspace(request, call_next):
 
 class FileUploadLimit:
     """Reject oversized bodies before multipart parsing can spool them."""
-    paths = {"/api/analyze-malware", "/api/malware/analyze", "/api/v1/malware/scan", "/malware/predict"}
+    paths = {"/api/analyze-malware", "/api/malware/analyze", "/api/v1/malware/scan", "/malware/predict", "/api/metadefender/file"}
     max_bytes = 100 * 1024 * 1024 + 128 * 1024
 
     def __init__(self, app):
@@ -120,8 +124,9 @@ class FileUploadLimit:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or scope["method"] != "POST" or scope["path"].rstrip("/") not in self.paths:
             return await self.app(scope, receive, send)
+        limit = 50 * 1024 * 1024 + 128 * 1024 if scope["path"].rstrip("/") == "/api/metadefender/file" else self.max_bytes
         length = Headers(scope=scope).get("content-length", "")
-        if length.isdecimal() and int(length) > self.max_bytes:
+        if length.isdecimal() and int(length) > limit:
             response = JSONResponse({"detail": "Upload exceeds the server limit"}, status_code=413)
             return await response(scope, receive, send)
         total = 0
@@ -130,7 +135,7 @@ class FileUploadLimit:
             nonlocal total
             message = await receive()
             total += len(message.get("body", b""))
-            if total > self.max_bytes:
+            if total > limit:
                 raise HTTPException(413, "Upload exceeds the server limit")
             return message
 
@@ -273,13 +278,13 @@ def format_url_explanation(result: dict, served_model: str) -> dict:
             if name is None or impact is None:
                 continue
             features.append({
-                "feature": name.replace("_", " ").title(),
+                "feature": FEATURE_LABELS.get(name, name.replace("_", " ").title()),
                 "impact": impact,
                 "direction": "positive" if impact >= 0 else "negative",
-                "description": FEATURE_DESCRIPTIONS.get(name, f"Input feature {name}"),
+                "description": FEATURE_DESCRIPTIONS.get(name, FEATURE_LABELS.get(name, f"Input feature {name}")),
             })
     pred_class = result.get("predicted_class") or result.get("classification")
-    confidence = result.get("confidence")
+    confidence = result.get("model_confidence", result.get("confidence"))
     summary = f"{model_type} predicted {pred_class or 'an unavailable class'}."
     if confidence is not None:
         summary = f"{model_type} predicted {pred_class} with {confidence:.1%} confidence."
@@ -389,7 +394,8 @@ def url_predict(
     ).strip()
     if not cleaned_url:
         raise HTTPException(400, "A URL is required")
-    _parse_web_target(cleaned_url)
+    parsed = _parse_web_target(cleaned_url)
+    dns_status = _verify_web_target_dns(parsed.hostname)
     mtype = (
         (req.model_type if req and req.model_type else None)
         or model_type
@@ -400,14 +406,138 @@ def url_predict(
 
     # Enrich response format for UI normalization
     cls = res.get("predicted_class", "unknown")
-    res["classification"] = cls
-    res["prediction"] = cls
+    reputation = url_reputation(cleaned_url)
+    classification = "malware" if reputation == "matched" else cls
+    res["classification"] = classification
+    res["prediction"] = classification
+    res["threat_intelligence"] = reputation
+    res["dns_status"] = dns_status
+    if reputation == "matched":
+        res["model_confidence"] = res.get("confidence")
+        res["confidence"] = None
+    elif mtype == "auto" and served_model == "deep_learning" and cls in {"phishing", "malware", "defacement"}:
+        try:
+            comparison = predict_url(cleaned_url, scores_only=True)
+            res["model_comparison"] = {
+                "model_name": URL_PROVENANCE["ensemble"][0],
+                "classification": comparison["predicted_class"],
+                "confidence": comparison["confidence"],
+            }
+        except Exception:
+            logger.warning("URL model comparison was unavailable", exc_info=True)
+    for feature in res.get("top_features") or []:
+        name = feature.get("feature")
+        if name in FEATURE_LABELS:
+            feature["feature"] = FEATURE_LABELS[name]
     res.update(url_model_provenance(served_model))
     res["scan_id"] = f"scan-{uuid4().hex}"
     res["timestamp"] = datetime.now(timezone.utc).isoformat()
-    res["risk_level"] = {"benign": "Safe", "phishing": "Suspicious", "malware": "Malicious", "defacement": "Malicious"}.get(cls.lower())
+    res["risk_level"] = {"benign": "Safe", "phishing": "Suspicious", "malware": "Malicious", "defacement": "Malicious"}.get(classification.lower())
 
     return res
+
+
+@app.post("/api/url/reputation")
+def url_reputation_lookup(req: URLRequest):
+    target = (req.url or req.target or "").strip()
+    parsed = _parse_web_target(target)
+    _verify_web_target_dns(parsed.hostname)
+    reputation = url_reputation(parsed.geturl())
+    if reputation == "unavailable":
+        raise HTTPException(503, "Threat intelligence lookup is unavailable for this URL")
+    return {
+        "status": "success" if reputation == "matched" else "no_matches",
+        "url": redact_target(parsed.geturl()),
+        "provider": "abuse.ch",
+        "classification": "malware" if reputation == "matched" else None,
+        "threat_intelligence": reputation,
+    }
+
+
+@app.post("/api/metadefender/url")
+def metadefender_url_lookup(req: URLRequest):
+    target = _parse_web_target((req.url or req.target or "").strip())
+    if not is_public_reputation_host(target.hostname):
+        raise HTTPException(400, "Enter a public URL for MetaDefender Cloud")
+    if len(target._replace(query="", fragment="").geturl()) > 2048:
+        raise HTTPException(422, "Enter a public URL no longer than 2,048 characters")
+    indicator = redact_target(target.geturl())
+    if not indicator:
+        raise HTTPException(400, "A valid public URL is required")
+    _verify_web_target_dns(target.hostname)
+    evidence = call_metadefender(metadefender_client.lookup_url, indicator)
+    return {
+        "status": "success" if evidence["sources"] or evidence["detected_by"] else "no_matches",
+        "url": indicator,
+        "provider": "MetaDefender Cloud",
+        **evidence,
+    }
+
+
+def call_metadefender(operation, *args):
+    try:
+        return operation(*args)
+    except PermissionError:
+        raise HTTPException(503, "MetaDefender Cloud is unavailable in this deployment") from None
+    except ProviderHTTPError as error:
+        status = error.response.status_code if error.response is not None else None
+        if status in {401, 403}:
+            raise HTTPException(503, "MetaDefender Cloud did not authorize the request") from None
+        if status == 429:
+            raise HTTPException(429, "MetaDefender Cloud rate limit reached. Try again later.") from None
+        if status in {400, 413, 415, 422}:
+            raise HTTPException(status, "MetaDefender Cloud did not accept this input") from None
+        raise HTTPException(502, "MetaDefender Cloud request failed") from None
+    except (RequestException, ValueError):
+        raise HTTPException(502, "MetaDefender Cloud request failed") from None
+
+
+@app.post("/api/metadefender/file", status_code=202)
+def metadefender_file_submit(request: Request, file: UploadFile = File(...), consent: bool = Form(False)):
+    with file.file as contents:
+        if not consent:
+            raise HTTPException(400, "Confirm that the file can be sent to MetaDefender Cloud")
+        rate_limit(request, "metadefender_file")
+        digest = hashlib.sha256()
+        size = 0
+        while chunk := contents.read(1024 * 1024):
+            size += len(chunk)
+            if size > 50 * 1024 * 1024:
+                raise HTTPException(413, "File exceeds the 50 MB limit")
+            digest.update(chunk)
+        if not size:
+            raise HTTPException(400, "File is empty")
+        contents.seek(0)
+        name = (file.filename or "sample.bin").replace("\\", "/").rsplit("/", 1)[-1][:255] or "sample.bin"
+        data_id = call_metadefender(metadefender_client.submit_file, contents, name)
+    return {
+        "scan_id": f"cloud-{uuid4().hex}", "filename": name, "file_size": size, "sha256": digest.hexdigest(),
+        "provider": "MetaDefender Cloud", "data_id": data_id, "status": "pending", "progress": 0,
+    }
+
+
+@app.get("/api/metadefender/file/{scan_id}")
+def metadefender_file_status(scan_id: str, request: Request):
+    owner = request.state.identity.id
+    with Session() as db:
+        scan = owned_scan(db, owner, scan_id)
+        if scan.kind != "cloud_file":
+            raise HTTPException(404, "MetaDefender file scan was not found")
+        evidence = db.get(AnalysisResult, scan.id).evidence
+        if scan.status != "pending":
+            return evidence
+
+    update = call_metadefender(metadefender_client.file_result, evidence["data_id"])
+    if update["status"] == "pending":
+        return {**evidence, **update}
+    with Session.begin() as db:
+        scan = owned_scan(db, owner, scan_id)
+        result = db.get(AnalysisResult, scan.id)
+        if scan.status == "pending":
+            result.evidence = {**result.evidence, **update}
+            scan.status = update["status"]
+            scan.completed_at = utcnow()
+        return result.evidence
 
 
 @app.post("/api/url/predict-dl")
@@ -457,7 +587,8 @@ def explain_url_endpoint(
     ).strip()
     if not target_url:
         raise HTTPException(400, "A URL is required")
-    _parse_web_target(target_url)
+    parsed = _parse_web_target(target_url)
+    _verify_web_target_dns(parsed.hostname)
     target_model = (req.model if req and req.model else None) or model or "auto"
     result, served_model = _run_url_model(target_url, target_model)
     return {**format_url_explanation(result, served_model), "target_url": redact_target(target_url)}
@@ -495,8 +626,11 @@ def get_explanation_endpoint(
 # ==========================================
 
 def _parse_web_target(target: str):
+    after_scheme = re.sub(r"^https?://", "", target, flags=re.IGNORECASE)
+    if re.match(r"^https?(?://|:(?![0-9]))", after_scheme, flags=re.IGNORECASE):
+        raise HTTPException(400, "Check the URL prefix. Use https:// once, followed by the hostname.")
     try:
-        if not target or len(target) > 4096 or any(char.isspace() for char in target):
+        if not target or len(target) > 4096 or "\\" in target or any(char.isspace() or ord(char) < 32 for char in target):
             raise ValueError("Invalid URL length or whitespace")
         absolute_url = target if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", target) else f"http://{target}"
         parsed = urlsplit(absolute_url)
@@ -508,10 +642,30 @@ def _parse_web_target(target: str):
             and parsed.username is None and parsed.password is None
             and port != 0
         ):
+            try:
+                ipaddress.ip_address(hostname)
+            except ValueError:
+                ascii_host = hostname.encode("idna").decode("ascii").removesuffix(".")
+                if len(ascii_host) > 253 or not all(
+                    re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                    for label in ascii_host.split(".")
+                ):
+                    raise ValueError("Invalid hostname")
             return parsed
-    except ValueError:
+    except (ValueError, UnicodeError):
         pass
     raise HTTPException(400, "An HTTP or HTTPS URL with a hostname is required")
+
+
+def _verify_web_target_dns(hostname: str) -> str:
+    status = hostname_dns_status(hostname)
+    if status == "nxdomain":
+        raise HTTPException(422, "DNS could not find this hostname. Check the spelling and domain suffix.")
+    if status == "no_address":
+        raise HTTPException(422, "DNS returned no IPv4 or IPv6 address for this hostname.")
+    if status == "unavailable":
+        raise HTTPException(503, "DNS lookup is unavailable. Try again in a moment.")
+    return status
 
 
 @app.get("/api/intelligence/url")
@@ -546,6 +700,7 @@ def url_intelligence_endpoint(
         raise HTTPException(400, "A URL is required")
     parsed = _parse_web_target(target_url)
     domain = parsed.hostname
+    _verify_web_target_dns(domain)
     asn_info = get_asn_features(domain)
     ip = asn_info["resolved_ip"] or None
     asn_num = asn_info["asn"] or None
@@ -619,6 +774,7 @@ def graph_infrastructure_endpoint(
     if not target_url:
         raise HTTPException(400, "A URL is required")
     domain = _parse_web_target(target_url).hostname
+    _verify_web_target_dns(domain)
     from url_pipeline.explain_gnn import predict_url_gnn
     try:
         prediction = predict_url_gnn(target_url)
@@ -704,6 +860,7 @@ def dynamic_analysis_reports(req: DynamicRequest):
     indicator = redact_target(target if "://" in target else f"{parsed.scheme}://{target}")
     if not indicator or len(target) > 2048:
         raise HTTPException(422, "Enter a URL no longer than 2,048 characters")
+    _verify_web_target_dns(parsed.hostname)
     try:
         reports = client.search_url_reports(indicator)
     except HTTPError as error:
@@ -784,6 +941,7 @@ async def dynamic_analysis_preview(socket: WebSocket):
         if not isinstance(url, str) or len(url) > 4096:
             raise ValueError("Invalid preview URL")
         parsed = _parse_web_target(url.strip())
+        await run_in_threadpool(_verify_web_target_dns, parsed.hostname)
         await run_in_threadpool(require_public_target, parsed)
     except WebSocketDisconnect:
         return
@@ -904,6 +1062,7 @@ def dynamic_analysis_start(
         raise HTTPException(400, "A URL is required")
 
     parsed = _parse_web_target(target_url)
+    _verify_web_target_dns(parsed.hostname)
     require_public_target(parsed)
     try:
         agent_data = run_dynamic_inspection(target_url)

@@ -99,6 +99,8 @@ def workspace(tmp_path, monkeypatch):
         }
 
     monkeypatch.setattr(main, "predict_url", prediction)
+    monkeypatch.setattr(main, "url_reputation", lambda _: "no_match")
+    monkeypatch.setattr(main, "hostname_dns_status", lambda _: "resolved")
     yield main.app, accounts, store, outbox
     engine.dispose()
 
@@ -141,6 +143,217 @@ def test_local_workspace_opens_without_a_browser_session(workspace, monkeypatch)
     assert len(returning.get("/api/history").json()) == 1
     remote = TestClient(app, base_url=config["base_url"], client=("192.0.2.1", 50000), headers=HEADERS)
     assert remote.get("/api/history").status_code == 401
+
+
+def test_malformed_url_prefix_is_rejected_before_creating_investigation(workspace, monkeypatch):
+    app, _, _, _ = workspace
+    monkeypatch.setenv("CYBERXAI_LOCAL_WORKSPACE", "true")
+    client = TestClient(app, base_url="http://localhost:5173", client=("127.0.0.1", 50000), headers=HEADERS)
+    for url in ("https//goggle.com", "https://https//goggle.com", "https://https://google.com", "https:/google.com"):
+        response = client.post("/api/url/predict", json={"url": url})
+        assert response.status_code == 400
+        assert "URL prefix" in response.json()["detail"]
+    assert client.get("/api/history").json() == []
+    assert client.post("/api/url/predict", json={"url": "https://google.com/", "model_type": "ensemble"}).status_code == 200
+
+
+def test_exact_url_reputation_updates_saved_verdict_and_preserves_model_scores(workspace, monkeypatch):
+    app, _, _, _ = workspace
+    from src.api import main
+
+    monkeypatch.setenv("CYBERXAI_LOCAL_WORKSPACE", "true")
+    monkeypatch.setattr(main, "url_reputation", lambda _: "matched")
+    monkeypatch.setattr(main, "predict_url", lambda url: {
+        "url": url, "predicted_class": "benign", "confidence": 0.808,
+        "probabilities": {"benign": 0.808, "malware": 0.192},
+        "top_features": [{"feature": "abuse_urlhaus_match", "shap_value": 0.2}],
+    })
+    client = TestClient(app, base_url="http://localhost:5173", client=("127.0.0.1", 50000), headers=HEADERS)
+    response = client.post("/api/url/predict", json={"url": "https://example.com/", "model_type": "ensemble"})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["classification"] == "malware" and result["confidence"] is None
+    assert result["predicted_class"] == "benign" and result["model_confidence"] == 0.808
+    assert "abuse" not in response.text.lower() and "urlhaus" not in response.text.lower()
+    saved = client.get("/api/investigations/" + result["scan_id"]).json()
+    assert saved["classification"] == "malware" and saved["confidence"] is None
+    assert saved["evidence"]["threat_intelligence"] == "matched"
+
+
+def test_explicit_url_reputation_lookup_only_saves_matches(workspace, monkeypatch):
+    app, _, _, _ = workspace
+    from src.api import main
+
+    monkeypatch.setenv("CYBERXAI_LOCAL_WORKSPACE", "true")
+    client = TestClient(app, base_url="http://localhost:5173", client=("127.0.0.1", 50000), headers=HEADERS)
+    payload = {"url": "https://example.com/?session=private-test#fragment"}
+    no_match = client.post("/api/url/reputation", json=payload)
+    assert no_match.status_code == 200 and no_match.json()["status"] == "no_matches"
+    assert "x-investigation-id" not in no_match.headers
+    monkeypatch.setattr(main, "url_reputation", lambda _: "unavailable")
+    failure = client.post("/api/url/reputation", json=payload)
+    assert failure.status_code == 503 and "x-investigation-id" not in failure.headers
+    monkeypatch.setattr(main, "url_reputation", lambda _: "matched")
+    match = client.post("/api/url/reputation", json=payload)
+    assert match.status_code == 200 and match.json()["url"] == "https://example.com/"
+    saved = client.get("/api/investigations/" + match.headers["x-investigation-id"]).json()
+    assert saved["kind"] == "reputation" and saved["classification"] == "malware"
+    assert "private-test" not in saved["url"] and "private-test" not in str(saved["evidence"])
+
+
+def test_metadefender_lookup_saves_only_sanitized_reputation_fields(workspace, monkeypatch):
+    import json
+    from requests import Response
+    from url_pipeline import metadefender_client
+
+    app, _, _, _ = workspace
+    monkeypatch.setenv("CYBERXAI_LOCAL_WORKSPACE", "true")
+    monkeypatch.setenv("METADEFENDER_API_KEY", "fake-local-test-key")
+    calls = []
+
+    def provider_get(url, *, headers, timeout, allow_redirects):
+        calls.append(url)
+        assert headers["apikey"] == "fake-local-test-key" and not allow_redirects
+        response = Response()
+        response.status_code = 200
+        response._content = json.dumps({
+            "lookup_results": {"detected_by": 1, "sources": [
+                {"provider": "Example reputation engine", "assessment": "malicious", "internal_id": "ignored"},
+            ]},
+            "whois": {"registrant_email": "ignored@example.com"},
+        }).encode()
+        return response
+
+    monkeypatch.setattr(metadefender_client.requests, "get", provider_get)
+    client = TestClient(app, base_url="http://localhost:5173", client=("127.0.0.1", 50000), headers=HEADERS)
+    private_url = client.post("/api/metadefender/url", json={"url": "http://127.0.0.1/"})
+    assert private_url.status_code == 400 and calls == []
+    long_url = client.post("/api/metadefender/url", json={"url": "https://example.com/" + "a" * 2048})
+    assert long_url.status_code == 422 and calls == []
+    response = client.post("/api/metadefender/url", json={"url": "https://example.com/?session=private#fragment"})
+    assert response.status_code == 200
+    assert calls == ["https://api.metadefender.com/v4/url/https%3A%2F%2Fexample.com%2F"]
+    result = response.json()
+    assert result["detected_by"] == 1 and result["url"] == "https://example.com/"
+    assert result["sources"] == [{"provider": "Example reputation engine", "assessment": "malicious"}]
+    assert not {"whois", "classification", "confidence"}.intersection(result)
+    saved = client.get("/api/investigations/" + response.headers["x-investigation-id"]).json()
+    assert saved["kind"] == "reputation" and saved["evidence"] == result
+
+
+def test_cloud_file_scan_requires_consent_and_persists_completed_result(workspace, monkeypatch):
+    import hashlib
+    import json
+    from requests import Response
+    from url_pipeline import metadefender_client
+
+    app, _, _, _ = workspace
+    monkeypatch.setenv("CYBERXAI_LOCAL_WORKSPACE", "true")
+    monkeypatch.setenv("METADEFENDER_API_KEY", "fake-local-test-key")
+    content = b"CyberXAI benign scan fixture"
+    calls = []
+
+    def response(payload):
+        result = Response()
+        result.status_code = 200
+        result._content = json.dumps(payload).encode()
+        return result
+
+    def submit(url, *, files, headers, timeout, allow_redirects):
+        calls.append(url)
+        name, file, media_type = files["file"]
+        assert name == "fixture.txt" and media_type == "application/octet-stream"
+        assert file.read() == content
+        assert headers["apikey"] == "fake-local-test-key" and not allow_redirects
+        return response({"data_id": "cloud-test"})
+
+    def status(url, **_):
+        calls.append(url)
+        if calls.count(url) == 1:
+            return response({"process_info": {"progress_percentage": 30}})
+        return response({"process_info": {"progress_percentage": 100}, "scan_results": {
+            "total_avs": 6, "total_detected_avs": 0, "scan_all_result_i": 0,
+        }})
+
+    monkeypatch.setattr(metadefender_client.requests, "post", submit)
+    monkeypatch.setattr(metadefender_client.requests, "get", status)
+    client = TestClient(app, base_url="http://localhost:5173", client=("127.0.0.1", 50000), headers=HEADERS)
+    files = {"file": ("fixture.txt", content, "text/plain")}
+    assert client.post("/api/metadefender/file", files=files).status_code == 400
+    assert not calls
+    submitted = client.post("/api/metadefender/file", files=files, data={"consent": "true"})
+    assert submitted.status_code == 202
+    scan_id = submitted.headers["x-investigation-id"]
+    assert submitted.json()["sha256"] == hashlib.sha256(content).hexdigest()
+    endpoint = "/api/metadefender/file/" + scan_id
+    assert client.get(endpoint).json()["status"] == "pending"
+    completed = client.get(endpoint).json()
+    assert completed["status"] == "completed" and completed["engines"] == 6 and completed["detections"] == 0
+    assert client.get(endpoint).json() == completed
+    assert len(calls) == 3
+    saved = client.get("/api/investigations/" + scan_id).json()
+    assert saved["kind"] == "cloud_file" and saved["status"] == "completed"
+    other = TestClient(app, base_url="https://untrusted.example", headers=HEADERS)
+    assert other.get(endpoint).status_code == 401
+
+
+def test_automatic_url_analysis_records_model_disagreement(workspace, monkeypatch):
+    app, _, _, _ = workspace
+    from src.api import main
+
+    monkeypatch.setenv("CYBERXAI_LOCAL_WORKSPACE", "true")
+    monkeypatch.setattr(main, "_run_url_model", lambda url, model: ({
+        "url": url, "predicted_class": "phishing", "confidence": 0.839,
+    }, "deep_learning"))
+    monkeypatch.setattr(main, "predict_url", lambda url, *, scores_only: {
+        "predicted_class": "benign", "confidence": 0.4,
+    })
+    client = TestClient(app, base_url="http://localhost:5173", client=("127.0.0.1", 50000), headers=HEADERS)
+    response = client.post("/api/url/predict", json={"url": "https://example.com/", "model_type": "auto"})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["classification"] == "phishing" and result["confidence"] == 0.839
+    assert result["model_comparison"]["classification"] == "benign"
+    assert result["model_comparison"]["confidence"] == 0.4
+    saved = client.get("/api/investigations/" + result["scan_id"]).json()
+    assert saved["evidence"]["model_comparison"] == result["model_comparison"]
+    manual = client.post("/api/url/predict", json={"url": "https://example.com/", "model_type": "dl"})
+    assert manual.status_code == 200 and "model_comparison" not in manual.json()
+
+
+@pytest.mark.parametrize(("dns_status", "status_code", "message"), [
+    ("nxdomain", 422, "DNS could not find this hostname"),
+    ("no_address", 422, "DNS returned no IPv4 or IPv6 address"),
+    ("unavailable", 503, "DNS lookup is unavailable"),
+])
+def test_new_url_analyses_require_dns_before_running(workspace, monkeypatch, dns_status, status_code, message):
+    app, _, _, _ = workspace
+    from src.api import main
+
+    monkeypatch.setenv("CYBERXAI_LOCAL_WORKSPACE", "true")
+    monkeypatch.setattr(main, "hostname_dns_status", lambda _: dns_status)
+    monkeypatch.setattr(main, "dynamic_inspection_enabled", lambda: True)
+    monkeypatch.setattr(main, "falcon_reports_configured", lambda: True)
+    from url_pipeline.hybrid_analysis_client import client as falcon
+    monkeypatch.setattr(falcon, "api_key", "fake-local-test-key")
+
+    def unexpected_analysis(*_):
+        pytest.fail("URL analysis ran after DNS validation failed")
+
+    for operation in ("_run_url_model", "url_reputation", "get_asn_features", "run_dynamic_inspection"):
+        monkeypatch.setattr(main, operation, unexpected_analysis)
+    monkeypatch.setattr(falcon, "search_url_reports", unexpected_analysis)
+    monkeypatch.setattr(main.metadefender_client, "lookup_url", unexpected_analysis)
+    client = TestClient(app, base_url="http://localhost:5173", client=("127.0.0.1", 50000), headers=HEADERS)
+    for endpoint in (
+        "/api/url/predict", "/api/url/predict-dl", "/api/url/predict-gnn", "/api/xai/url",
+        "/api/intelligence/url", "/api/graph/infrastructure", "/api/dynamic-analysis/start",
+        "/api/dynamic-analysis/reports", "/api/url/reputation", "/api/metadefender/url",
+    ):
+        response = client.post(endpoint, json={"url": "https://c.xom/"})
+        assert response.status_code == status_code, endpoint
+        assert message in response.json()["detail"] and "x-investigation-id" not in response.headers
+    assert client.get("/api/history").json() == []
 
 
 def test_tunnel_demo_is_separate_from_local_workspace(workspace, monkeypatch):
