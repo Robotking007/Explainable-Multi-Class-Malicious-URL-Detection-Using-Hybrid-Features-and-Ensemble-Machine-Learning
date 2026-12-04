@@ -88,6 +88,51 @@ body { background: var(--workspace-bg); color: var(--workspace-text); font-famil
 .workspace-heading-actions, .workspace-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .workspace-heading-actions .soc-btn-primary, .workspace-heading-actions .soc-btn-secondary { white-space: nowrap; }
 .workspace-range .soc-input { font-size: 12px; min-width: 122px; }
+.workspace-shell select {
+  background: var(--workspace-surface);
+  border-color: var(--workspace-border);
+  color: var(--workspace-text);
+}
+.workspace-shell select:focus-visible {
+  outline: 2px solid var(--workspace-accent);
+  outline-offset: 2px;
+}
+.workspace-shell select:disabled { cursor: not-allowed; }
+.workspace-shell option { background: var(--workspace-surface); color: var(--workspace-text); }
+
+@supports (appearance: base-select) {
+  .workspace-shell select,
+  .workspace-shell select::picker(select) { appearance: base-select; }
+
+  .workspace-shell select { gap: 12px; }
+  .workspace-shell select:enabled { cursor: pointer; }
+  .workspace-shell select::picker-icon { color: var(--workspace-muted); }
+  .workspace-shell select:open::picker-icon { rotate: 180deg; }
+  .workspace-shell select::picker(select) {
+    margin-block: 5px;
+    padding: 4px;
+    border: 1px solid var(--workspace-border);
+    border-radius: var(--workspace-radius);
+    background: var(--workspace-surface);
+    color: var(--workspace-text);
+    box-shadow: 0 8px 20px #0005;
+  }
+  .workspace-shell option {
+    gap: 10px;
+    padding: 7px 8px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .workspace-shell option:checked {
+    background: color-mix(in srgb, var(--workspace-accent) 17%, var(--workspace-surface));
+    color: var(--workspace-text);
+  }
+  .workspace-shell option:is(:hover, :focus-visible) {
+    outline: 1px solid var(--workspace-accent);
+    outline-offset: -1px;
+  }
+  .workspace-shell option::checkmark { order: 1; margin-inline-start: auto; color: var(--workspace-accent); }
+}
 .workspace-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
 .workspace-metrics.compact { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
 .workspace-metric { padding: 15px 17px; min-height: 108px; }
