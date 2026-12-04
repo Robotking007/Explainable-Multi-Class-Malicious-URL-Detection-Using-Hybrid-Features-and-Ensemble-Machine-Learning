@@ -143,6 +143,24 @@ def test_local_workspace_opens_without_a_browser_session(workspace, monkeypatch)
     assert remote.get("/api/history").status_code == 401
 
 
+def test_tunnel_demo_is_separate_from_local_workspace(workspace, monkeypatch):
+    app, _, _, _ = workspace
+    origin = "https://team-demo.example.com"
+    monkeypatch.setenv("CYBERXAI_LOCAL_WORKSPACE", "true")
+    monkeypatch.setenv("CYBERXAI_DEMO_ORIGIN", origin)
+    monkeypatch.setenv("CYBERXAI_ALLOWED_ORIGINS", origin)
+    client = TestClient(app, base_url="http://localhost:5173", client=("127.0.0.1", 50000))
+    headers = {"X-Forwarded-Host": "team-demo.example.com", "Origin": origin, "X-CyberXAI-CSRF": "1"}
+    local = client.get("/api/account/me").json()
+    response = client.get("/api/account/me", headers=headers)
+    assert response.status_code == 200 and "set-cookie" not in response.headers
+    demo = response.json()
+    assert local["role"] == "admin" and demo["role"] == "user" and demo["id"] != local["id"]
+    assert client.get("/api/account/me", headers={"X-Forwarded-Host": "other.example.com"}).status_code == 401
+    assert client.post("/api/models/reload-cache", headers=headers).status_code == 403
+    assert client.post("/api/dynamic-analysis/start", headers=headers).status_code == 403
+
+
 def test_authentication_and_single_use_tokens(workspace):
     app, accounts, store, outbox = workspace
     email = "analyst@example.com"

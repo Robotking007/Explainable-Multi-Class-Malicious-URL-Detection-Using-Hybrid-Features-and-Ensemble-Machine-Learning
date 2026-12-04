@@ -65,7 +65,7 @@ from api.chatbot import ask_chatbot  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
-from .accounts import allowed_origins, flag, request_guard, router as account_router, workspace_identity
+from .accounts import DEMO_WORKSPACE_ID, allowed_origins, flag, request_guard, router as account_router, workspace_identity
 from .investigations import InvestigationRoute, owned_scan, redact_target, router as investigation_router
 from .store import AnalysisResult, Session, record_activity
 
@@ -770,7 +770,9 @@ async def dynamic_analysis_preview(socket: WebSocket):
         await socket.close(code=1008)
         return
     try:
-        await run_in_threadpool(workspace_identity, socket, socket.url.path)
+        identity = await run_in_threadpool(workspace_identity, socket, socket.url.path)
+        if identity.id == DEMO_WORKSPACE_ID:
+            raise HTTPException(403, "Live browser preview is unavailable in the open demo")
     except HTTPException:
         await socket.close(code=1008)
         return
@@ -888,10 +890,13 @@ async def dynamic_analysis_preview(socket: WebSocket):
 @app.get("/dynamic-analysis/")
 @app.post("/dynamic-analysis/")
 def dynamic_analysis_start(
+    request: Request,
     req: Optional[DynamicRequest] = None,
     url: Optional[str] = Query(None),
     target: Optional[str] = Query(None),
 ):
+    if request.state.identity.id == DEMO_WORKSPACE_ID:
+        raise HTTPException(403, "Live browser inspection is unavailable in the open demo")
     if not dynamic_inspection_enabled():
         raise HTTPException(503, "Dynamic browser inspection requires an isolated outbound network")
     target_url = ((req.url or req.target if req else None) or url or target or "").strip()

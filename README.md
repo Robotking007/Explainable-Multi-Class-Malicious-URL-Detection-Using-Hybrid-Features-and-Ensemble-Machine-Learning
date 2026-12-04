@@ -817,6 +817,10 @@ Vite proxies `/api` to `http://127.0.0.1:8000` by default. Set `CYBERXAI_DEV_API
 
 Set `CYBERXAI_LOCAL_WORKSPACE=true` in `.env` to open the Command Center without signing in. Use loopback addresses for the frontend and API. Local investigations and preferences use a dedicated workspace record in the database.
 
+For team testing through VS Code Ports, forward the frontend port (usually `5173`). Keep FastAPI on `127.0.0.1:8000` and use the frontend's same-origin API proxy. Set `CYBERXAI_DEMO_ORIGIN` to the exact HTTPS tunnel origin, include that origin in `CYBERXAI_ALLOWED_ORIGINS` alongside the local origins, and restart FastAPI.
+
+The configured tunnel opens a shared demo workspace without signing in. Demo visitors share their investigation history and can look up existing sandbox reports. Live browser inspection and admin actions require the local workspace or an authorized account. Clear `CYBERXAI_DEMO_ORIGIN` and restart FastAPI to disable anonymous demo access.
+
 ### 4. Deployment, database migration, and retention
 
 - **Production database.** Set `CYBERXAI_DATABASE_URL` to a PostgreSQL URL using the `postgresql+psycopg` driver. Provision and back up that database, then run `python -m alembic upgrade head` with the same environment as the API.

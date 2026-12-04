@@ -5,6 +5,7 @@ from email.message import EmailMessage
 from hashlib import sha256
 from os import getenv
 from secrets import token_urlsafe
+from urllib.parse import urlsplit
 import logging
 import smtplib
 import ssl
@@ -29,6 +30,7 @@ DUMMY_HASH = PASSWORDS.hash(token_urlsafe())
 SESSION_COOKIE = "cyberxai_session"
 CSRF_HEADER = "X-CyberXAI-CSRF"
 LOCAL_WORKSPACE_ID = "00000000000000000000000000000000"
+DEMO_WORKSPACE_ID = "00000000000000000000000000000001"
 LOOPBACK_CLIENTS = {"127.0.0.1", "::1"}
 LOCAL_ACCOUNT_ROUTES = {("GET", "/api/account/me"), ("PATCH", "/api/account/profile"),
                         ("PATCH", "/api/account/preferences")}
@@ -76,24 +78,39 @@ class Identity:
 
 
 def workspace_identity(request, path):
+    forwarded_host = request.headers.get("x-forwarded-host")
+    is_loopback_host = request.url.hostname in LOOPBACK_CLIENTS | {"localhost"}
+    demo_origin = getenv("CYBERXAI_DEMO_ORIGIN", "").strip().rstrip("/")
+    if demo_origin.startswith("https://") and demo_origin in allowed_origins():
+        demo_host = urlsplit(demo_origin).netloc
+        # Dev Tunnels rewrites Host to localhost. Forwarded host only selects the guest workspace.
+        if demo_host and (request.url.netloc == demo_host or (is_loopback_host and forwarded_host == demo_host)):
+            if path.startswith("/api/account/") and (request.method, path) != ("GET", "/api/account/me"):
+                raise HTTPException(403, "Account settings are read-only in the open demo")
+            return shared_workspace(DEMO_WORKSPACE_ID, "Team Demo", "demo@cyberxai.invalid", "user")
+
     if (
         flag("CYBERXAI_LOCAL_WORKSPACE")
         and request.client and request.client.host in LOOPBACK_CLIENTS
-        and request.url.hostname in LOOPBACK_CLIENTS | {"localhost"}
+        and is_loopback_host and not forwarded_host
         and (not path.startswith("/api/account/") or (request.method, path) in LOCAL_ACCOUNT_ROUTES)
     ):
-        # Use one dedicated owner so local history and preferences survive restarts.
-        with Session.begin() as db:
-            if db.get(User, LOCAL_WORKSPACE_ID) is None:
-                insert = sqlite_insert if engine.dialect.name == "sqlite" else pg_insert
-                db.execute(insert(User).values(
-                    id=LOCAL_WORKSPACE_ID, full_name="Local Workspace", email="workspace@cyberxai.invalid",
-                    password_hash=DUMMY_HASH, role="admin", verified_at=utcnow(),
-                ).on_conflict_do_nothing(index_elements=[User.id]))
-                db.execute(insert(Preferences).values(user_id=LOCAL_WORKSPACE_ID)
-                           .on_conflict_do_nothing(index_elements=[Preferences.user_id]))
-        return Identity(LOCAL_WORKSPACE_ID, "admin", "")
+        return shared_workspace(LOCAL_WORKSPACE_ID, "Local Workspace", "workspace@cyberxai.invalid", "admin")
+
     return authenticate(request)
+
+
+def shared_workspace(workspace_id, name, email, role):
+    with Session.begin() as db:
+        if db.get(User, workspace_id) is None:
+            insert = sqlite_insert if engine.dialect.name == "sqlite" else pg_insert
+            db.execute(insert(User).values(
+                id=workspace_id, full_name=name, email=email,
+                password_hash=DUMMY_HASH, role=role, verified_at=utcnow(),
+            ).on_conflict_do_nothing(index_elements=[User.id]))
+            db.execute(insert(Preferences).values(user_id=workspace_id)
+                       .on_conflict_do_nothing(index_elements=[Preferences.user_id]))
+    return Identity(workspace_id, role, "")
 
 
 def authenticate(request):
