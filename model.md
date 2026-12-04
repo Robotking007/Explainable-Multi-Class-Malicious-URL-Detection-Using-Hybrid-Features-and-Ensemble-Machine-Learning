@@ -1,5 +1,36 @@
 # CyberXAI model training and evaluation
 
+## December 2026 URL checkpoint refresh
+
+The refreshed URL cohort combines recent URLhaus malware URL metadata, OpenPhish community indicators, Tranco homepage candidates, and historical labeled URLs. Defacement examples came from the historical corpus. Tranco rank identifies popular domains and serves as a proxy for the benign label. The URLhaus snapshot spans November 4 through December 4, 2026 UTC. The experiment uses URL strings and metadata for offline training. [URLhaus Community API](https://urlhaus.abuse.ch/api/) · [OpenPhish feeds](https://www.openphish.com/phishing_feeds.html) · [Tranco](https://tranco-list.eu/)
+
+The cohort contains 28,102 URLs from 23,020 domain groups. A stable hash assigns each domain group to one partition. There are 20,990 training, 3,347 validation, and 3,765 test URLs. Scalers and the n-gram vocabulary are fitted on training rows. Validation macro F1 selects the neural checkpoints. The refresh excludes feed membership and other feed-derived features from model inputs to avoid learning the source of the labels. It uses class weighting, with no SMOTE in this run.
+
+| Model | Previous test macro F1 | Refreshed test macro F1 | Refreshed test accuracy |
+| --- | ---: | ---: | ---: |
+| HybridURLNet | 65.38% | 71.87% | 74.29% |
+| URLInfraGNN | 70.98% | 74.45% | 76.65% |
+| Soft-voting ensemble | 66.97% | 76.86% | 80.48% |
+
+Both sets of checkpoints were evaluated on the same 3,765 URLs with offline infrastructure features. The domain split applies to the refreshed candidates. The original training domains are unavailable, so the historical portion may overlap with older training data. The fresh-source test subset has 1,624 URLs and no defacement examples. Refreshed accuracy on that subset was 91.69%, 93.84%, and 97.35% respectively. It contains only 38 OpenPhish rows, so it provides limited evidence for newer phishing campaigns.
+
+To reproduce the candidate training, place the three feed snapshots in the same directory and run:
+
+```powershell
+python scripts/build_url_refresh.py Dataset/merged_clean_urls.csv Dataset/refresh-2026-12-05
+python scripts/train_url_refresh.py Dataset/refresh-2026-12-05/url_cohort.csv Dataset/refresh-2026-12-05/candidates
+```
+
+The snapshot filenames are `urlhaus_recent.csv`, `openphish.txt`, and `tranco.zip`. The scripts write separate candidate artifacts. The original URL results below describe earlier experiments on different cohorts.
+
+The malware classifiers still use their earlier checkpoints. CIC-MalMem-2022 is the compatible memory benchmark in this workspace. EMBER2024 adds a version 3 feature schema, while the static model expects EMBER version 2 vectors. The API sequence model expects MalAPI2019 call IDs and its malware family vocabulary. [UNB dataset catalog](https://www.unb.ca/cic/datasets/) · [EMBER2024 feature schema](https://github.com/FutureComputing4AI/EMBER2024#ember-feature-version-3)
+
+### Subsequent abuse.ch feed check
+
+A subsequent local Threat Analyzer refresh activated 187,126 URLhaus records and 94,230 ThreatFox URL, domain, and IP indicators. Counts are feed rows before index deduplication. The update includes 37 indicators from the ThreatFox recent query that were newer than its full export.
+
+A later URLhaus snapshot contained 73 URL records first seen after the training snapshot cutoff. Of those, 69 were on domain groups absent from the entire training cohort. All three existing URL checkpoints classified those 69 records as malware in offline model-only inference. This was a small, malware-only check from one source. It measures performance on those examples and supplies no benign false-positive estimate or eight-family API sequence result. ThreatFox and URLhaus supply indicator metadata. MalAPI2019 training requires numeric API-call traces and family labels. [URLhaus API](https://urlhaus.abuse.ch/api/) · [ThreatFox API](https://threatfox.abuse.ch/api/)
+
 CyberXAI trains supervised models for two related problems. The URL models classify a submitted URL as **benign**, **phishing**, **defacement**, or **malware**. The malware models classify pre-extracted memory, static executable, or Windows API sequence features. This guide describes the data used, how each model learns, how the saved scores were produced, and what those scores measure.
 
 ## Reading this guide
@@ -288,6 +319,43 @@ For the three URL engines, the principal checkpoint filenames are `url_voting_cl
 Dynamic INT8 quantization is an optional deployment technique supported by the neural model classes for linear layers. It can reduce model size and change CPU inference cost by using lower-precision weights where supported. The reported URL accuracy and F1 values describe their evaluated checkpoints. A separately quantized deployment should record its own result comparisons and latency. [HybridURLNet quantization](src/url_pipeline/dl_model.py) · [URLInfraGNN quantization](src/url_pipeline/gnn_model.py)
 
 ## Limitations and stronger evaluations
+
+### Leakage and bias audit of the December 2026 URL refresh
+
+The frozen 28,102-row cohort has **zero** cross-partition matches by stored domain group, exact URL, or model-normalized URL. The training code fits scalers and TF-IDF on the training partition and excludes direct threat-feed indicators from its model inputs. Eighteen test URLs share an identical path and query of at least 12 characters with a training URL on another domain. Shared paths are a possible campaign overlap signal and do not establish common ownership or campaign membership.
+
+The 45-feature static URL representation maps **1,864 of 3,765 test rows** to vectors also seen in training. Distinct URLs can produce identical lexical counts and flags. HybridURLNet consumes these features directly. The ensemble also uses character n-grams, and URLInfraGNN uses a separate feature builder.
+
+HybridURLNet scored **78.22% accuracy** on rows with a static vector seen in training and **70.44%** on the 1,901 rows with new static vectors. The voting ensemble scored **86.37%** and **74.70%**, respectively. The groups have different class mixes. All 182 defacement rows are in the new-vector group, and 1,237 of the 1,864 seen-vector rows are benign. These results describe the subgroups and leave the cause of the gap unresolved.
+
+The recent-source subset is strongly biased by how examples were collected. All 879 Tranco test URLs are homepages. The subset includes 707 URLhaus malware URLs, 38 OpenPhish URLs, and zero defacement URLs. A rule that labels the bare root path as benign and every other path as malware reaches **97.54%** on that subset and **64.41%** on the full test set. This is a diagnostic for collection bias. The recent-source accuracy should not be used as an estimate of live performance.
+
+On the full 3,765-URL test set, the voting ensemble reached **80.48% accuracy** and **76.86% macro F1**. Its accuracy on the 2,141 historical-source test rows was **67.68%**. Its phishing recall was **58.48%** on 908 examples, versus **96.15%** defacement recall on 182 examples. The shared holdout measures unseen domain groups within this cohort. Training and test contain examples from the same feed snapshots. A future-date cohort with benign deep links and login pages, campaign grouping, and more recent phishing and defacement examples would better test deployment performance.
+
+### API sequence overlap
+
+Reconstructing the MalAPI2019 row split with seed 42 found **157 of 1,422 test rows (11.04%)** with an identical normalized API-call sequence in training. Seventeen of those test rows had at least one conflicting training family label for the same sequence. Scoring the existing checkpoint reproduced **67.30%** overall accuracy. It scored **92.36%** on the 157 overlapping rows and **64.19%** on the 1,265 rows whose sequences were absent from training. The filtered score is a diagnostic on the existing checkpoint. A new evaluation should group identical sequences before splitting and report label conflicts separately.
+
+To test an **85% accuracy target**, an experiment reduced the dataset to 6,485 distinct, consistently labeled traces and excluded 33 groups with conflicting labels. It assigned 3,890 traces to training, 1,297 to validation, and 1,298 to a separate final test. The vocabulary and IDF weights were fitted on training traces. Eight SVM configurations compared n-grams from the trace body with a combination of body, first 256 calls, and last 256 calls. The configuration selected on validation reached **62.22% accuracy** and **64.12% macro F1** on the final test. The target remains unverified. The served checkpoint retains its historical benchmark. [Reproduction script](scripts/evaluate_api_sequence_refresh.py) · [Published sequence-grouped re-evaluation](https://www.mdpi.com/2073-431x/15/11/814)
+
+### MalwareBazaar-derived API sequence experiment
+
+WinMalD-V1 provides pre-extracted Windows API-call sequences from ten named malware families whose samples were sourced from abuse.ch MalwareBazaar. The available report dates for usable traces span February 2020 to October 2024. The model used only API names and their order as inputs. Sample hashes and report dates were used for deduplication and splitting. The published CSV comes from the dataset authors. [Pinned WinMalD-V1 source](https://github.com/tyoung81-hanyang/malware-analysis-repo/tree/bbb3f4ef1cb49347847cab7852e2f75f2ce1c879)
+
+The CSV contained 3,357 records with valid sample IDs, including 1,091 with no API calls. We excluded 1,165 samples across 23 groups where an identical normalized trace carried conflicting labels. We removed a further 464 repeated traces, keeping the earliest dated observation for each remaining trace. This left **637 distinct traces** across ten families. TF-IDF was fitted on training traces, and eight class-weighted SVM configurations were compared on validation accuracy. Both evaluations selected a linear SVM with 1–3 call n-grams.
+
+| Evaluation | Train / validation / test | Test accuracy | Macro F1 |
+| --- | ---: | ---: | ---: |
+| Stratified by family after exact deduplication | 381 / 128 / 128 | 72.66% | 0.5712 |
+| Chronological by MalwareBazaar report date | 380 / 126 / 131 | 38.17% | 0.2525 |
+
+The chronological test covers August 23 to October 11, 2024. It contains 75 traces from AgentTesla, Formbook, and RedLine, which were absent from that training period. The model correctly classified **50 of 56 traces (89.29%)** from families it had already seen. The **85% overall target remains unmet**. On the stratified test, 43 of 128 traces had cosine similarity of at least 0.99 to a training trace in the fitted feature space. Accuracy on the other 85 was 63.53%, showing that exact deduplication alone left very similar examples across partitions. The WinMalD-V1 model is an offline experiment. Its named API calls and ten-family label set differ from the numeric call IDs and eight categories accepted by the production MalAPI2019 model.
+
+Run the [benchmark script](scripts/evaluate_winmald_api_sequences.py) on the source CSV with SHA-256 `672f07fa745b721e8e3a1869434ce5626145d941dba466760af46e5bbed28d0f` using `python scripts/evaluate_winmald_api_sequences.py Dataset/winmald/WinMalD-V1.csv reports/winmald_api_sequence_benchmark.json`.
+
+### Static PE feature overlap
+
+Reconstructing the uncapped BODMAS + EMBER training partition found **zero** exact matches among 146,870 internal test vectors and **13 of 199,956** external EMBER test vectors matching training across all 2,381 float32 features. The 13 matches share their labels. The local EMBER Parquet files lack binary hashes, so this audit checks exact feature equality and leaves file identity and related variants unverified. Exact feature overlap is too small to explain the reported 96.64% external accuracy.
 
 | Evaluation issue | Why it matters | How to measure it |
 | --- | --- | --- |

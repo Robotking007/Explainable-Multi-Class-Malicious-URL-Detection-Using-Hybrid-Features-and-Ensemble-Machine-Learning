@@ -1839,8 +1839,11 @@ def load_models_from_hf(req: Optional[LoadFromHfRequest] = None):
 @app.post("/api/models/reload-cache")
 def reload_model_cache():
     """
-    Clears and refreshes in-memory inference pipelines for DL, GNN, Ensemble, and Malware models.
+    Clears cached URL indicators and reloads the in-memory model pipelines.
     """
+    from url_pipeline.abuse_features import get_abuse_index
+
+    get_abuse_index.cache_clear()
     warmed = []
     try:
         from url_pipeline.explain_dl import load_dl_artifacts

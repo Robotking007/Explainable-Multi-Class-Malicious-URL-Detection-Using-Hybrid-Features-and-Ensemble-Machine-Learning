@@ -1,5 +1,7 @@
 # CyberXAI — Explainable Multi-Class Malicious URL & Malware Detection Platform
 
+The [December 2026 URL checkpoint refresh](model.md#december-2026-url-checkpoint-refresh) documents the new training data, domain-disjoint split, and comparison with the previous checkpoints.
+
 **CyberXAI** is an end-to-end, explainable cybersecurity threat intelligence platform combining **deep learning (`HybridURLNet`)**, **heterogeneous graph attention networks (`URLInfraGNN`)**, **classical soft-voting ensembles**, **malware forensics classifiers** for prepared memory, static PE, and Windows API sequence features, an **autonomous Playwright dynamic browser sandbox agent**, **CrowdStrike Falcon Sandbox (Hybrid Analysis v2)** integration, and a **Google Gemini 3.5 Flash SOC Analyst Copilot** behind a **React 19 + FastAPI** workbench.
 
 Supported model explanations include **GradientSHAP**, **Layer-2 GAT attention** ($\alpha_{ij}$), and **TreeSHAP**. The web app supports URL classification, on-demand page inspection, and SHA-256 identification of uploaded files. Model loaders can retrieve supported missing checkpoints from the [private Hugging Face model registry](https://huggingface.co/siddudavant/cyberxai-models) through [`src/model_registry.py`](src/model_registry.py).
@@ -57,7 +59,8 @@ The [model training guide](model.md) explains the datasets, feature engineering,
 | CIC-MalMem-2022 binary, sample-grouped | 11,584 | 99.97% accuracy, 3 false positives, 0 false negatives | [Grouped binary evaluation](model.md#grouped-binary-evaluation) |
 | CIC-MalMem-2022 four-class, historical row split | 11,612 | 87.81% accuracy and 0.8153 macro F1 | `malware_module_a_dynamic_baseline_metrics.json` |
 | BODMAS + EMBER | 146,870 internal and 199,956 external | 98.11% internal accuracy and 96.64% external accuracy | `malware_module_a_static_baseline_metrics.json` |
-| MalAPI2019 | 1,422 | 67.30% accuracy, 0.6885 macro F1, and 0.9175 macro ROC-AUC | `malware_module_a_api_sequence_metrics.json` |
+| MalAPI2019, historical row split | 1,422 | 67.30% accuracy, 0.6885 macro F1, and 0.9175 macro ROC-AUC | `malware_module_a_api_sequence_metrics.json` |
+| WinMalD-V1, offline chronological API sequence experiment | 131 | 38.17% accuracy and 0.2525 macro F1. Three of the test families were absent from training. | [MalwareBazaar-derived evaluation](model.md#malwarebazaar-derived-api-sequence-experiment) |
 
 The recorded HybridURLNet split contains 80,000 training rows and 20,000 held-out rows. The Airflow and Kaggle trainers report predictions from the same best-macro-F1 epoch as the saved weights. That makes the held-out split part of model selection. Both trainers drop a final singleton batch for batch normalization. [Airflow trainer](dags/tasks/model_training.py) · [Kaggle trainer](src/kaggle_kernel_train_url_dl.py) · [How to read the splits](model.md#splits-validation-and-metrics)
 

@@ -31,6 +31,7 @@ export default function ForensicsWorkspace() {
   const benchmark = data?.[config.report];
   const summary = config.split ? benchmark?.[config.split] : benchmark;
   const f1 = summary?.macro_f1 ?? summary?.['macro avg']?.['f1-score'];
+  const isApiSequence = module === 'api-sequence';
   return <div className={'forensics-workspace forensics-' + module} style={{ '--module-accent': config.color }}>
     <div className="domain-banner">
       <span className="domain-symbol"><Icon size={28} /></span>
@@ -38,11 +39,16 @@ export default function ForensicsWorkspace() {
     </div>
     <div className="forensics-method">
       <section><h2>Analysis method</h2><p>{config.method}</p></section>
-      <section><h2>Saved benchmark</h2>
+      <section>
+        <h2>{isApiSequence ? 'Historical benchmark · MalAPI2019 (deployed)' : 'Saved benchmark'}</h2>
         <div className="forensics-score"><strong>{summary?.accuracy == null ? '—' : (summary.accuracy * 100).toFixed(2) + '%'}</strong> Accuracy
           {f1 != null && <><strong>{Number(f1).toFixed(3)}</strong> Macro F1</>}</div>
+        {isApiSequence && <p>The original test split included API-call sequences also present in training.</p>}
         {benchmark?.binary_benign_vs_malware?.accuracy != null && <p>Binary accuracy {(benchmark.binary_benign_vs_malware.accuracy * 100).toFixed(2)}%</p>}
-        <Link className="workspace-inline-link" to={'/research/models?model=' + config.report}>Open full evaluation</Link></section>
+        <Link className="workspace-inline-link" to={'/research/models?model=' + config.report}>
+          {isApiSequence ? 'Open MalAPI2019 evaluation' : 'Open full evaluation'}
+        </Link>
+      </section>
     </div>
     <div className="forensics-console">
       <MalwareSamples fixedModule={config.module} onResult={() => setRevision(n => n + 1)} />
