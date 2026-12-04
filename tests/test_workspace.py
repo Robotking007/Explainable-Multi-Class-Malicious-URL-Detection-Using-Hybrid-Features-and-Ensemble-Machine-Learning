@@ -10,6 +10,59 @@ HEADERS = {"X-CyberXAI-CSRF": "1", "Origin": "http://localhost:5173"}
 PASSWORD = "defensive-workspace-123"
 
 
+@pytest.mark.parametrize("status,falls_back", [(503, True), (403, False)])
+def test_gemini_fallback_reports_serving_model(monkeypatch, status, falls_back):
+    from urllib.error import HTTPError
+
+    from src.api import chatbot
+
+    calls = []
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_FALLBACK_MODEL", "fallback-model")
+
+    def generate(model, key, payload, timeout):
+        calls.append((model, payload, timeout))
+        if model == "primary-model":
+            raise HTTPError("https://generativelanguage.googleapis.com", status, "test", None, None)
+        return "READY"
+
+    monkeypatch.setattr(chatbot, "_generate", generate)
+    if falls_back:
+        assert chatbot.ask_chatbot("Reply READY", None, model_name="primary-model") == ("READY", "fallback-model")
+        assert [model for model, _, _ in calls] == ["primary-model", "fallback-model"]
+        assert calls[0][1] == calls[1][1]
+    else:
+        with pytest.raises(HTTPError, match="403"):
+            chatbot.ask_chatbot("Reply READY", None, model_name="primary-model")
+        assert len(calls) == 1
+
+
+def test_falcon_url_reports_are_saved_without_url_query(workspace, monkeypatch):
+    from url_pipeline.hybrid_analysis_client import client as falcon
+
+    app, _, _, outbox = workspace
+    client = TestClient(app, headers=HEADERS)
+    setup_account(client, "falcon@example.com", outbox)
+    monkeypatch.setattr(falcon, "api_key", "test-key")
+    queried = []
+
+    def find(url):
+        queried.append(url)
+        return [{"sha256": "a" * 64, "verdict": "no specific threat"}] if url.endswith("/known") else []
+
+    monkeypatch.setattr(falcon, "search_url_reports", find)
+    response = client.post("/api/dynamic-analysis/reports", json={"url": "https://example.com/known?private=value#token"})
+    assert response.status_code == 200
+    assert queried == ["https://example.com/known"]
+    saved = client.get("/api/investigations/" + response.headers["x-investigation-id"]).json()
+    assert saved["kind"] == "dynamic" and saved["classification"] is None
+    assert saved["evidence"]["provider"] == "CrowdStrike Falcon Sandbox"
+    assert saved["evidence"]["reports"][0]["sha256"] == "a" * 64
+    missing = client.post("/api/dynamic-analysis/reports", json={"url": "https://example.com/missing"})
+    assert missing.json()["status"] == "no_matches"
+    assert "x-investigation-id" not in missing.headers
+
+
 @pytest.fixture
 def workspace(tmp_path, monkeypatch):
     monkeypatch.setenv("CYBERXAI_DATABASE_URL", f"sqlite:///{(tmp_path / 'workspace.db').as_posix()}")
@@ -66,6 +119,28 @@ def setup_account(client, email, outbox):
     verified = client.post("/api/account/verify-email", json={"token": outbox[(email, "verify")]})
     assert verified.status_code == 200
     assert login(client, email).status_code == 200
+
+
+def test_local_workspace_opens_without_a_browser_session(workspace, monkeypatch):
+    app, _, _, _ = workspace
+    monkeypatch.setenv("CYBERXAI_LOCAL_WORKSPACE", "true")
+    config = {"base_url": "http://127.0.0.1", "client": ("127.0.0.1", 50000), "headers": HEADERS}
+    local = TestClient(app, **config)
+    profile = local.get("/api/account/me")
+    assert profile.status_code == 200 and profile.json()["name"] == "Local Workspace"
+    assert "set-cookie" not in profile.headers
+    scan = {"url": "https://example.com", "model_type": "ensemble"}
+    assert local.post("/api/url/predict", json=scan).status_code == 200
+    assert local.patch("/api/account/profile", json={"full_name": "Local Analyst"}).status_code == 200
+    assert local.post("/api/account/logout").status_code == 401
+    assert local.get("/api/history", headers={"Host": "other.example"}).status_code == 401
+    assert local.post("/api/url/predict", headers={"X-CyberXAI-CSRF": "bad"}, json=scan).status_code == 403
+
+    returning = TestClient(app, **config)
+    assert returning.get("/api/account/me").json()["name"] == "Local Analyst"
+    assert len(returning.get("/api/history").json()) == 1
+    remote = TestClient(app, base_url=config["base_url"], client=("192.0.2.1", 50000), headers=HEADERS)
+    assert remote.get("/api/history").status_code == 401
 
 
 def test_authentication_and_single_use_tokens(workspace):

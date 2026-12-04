@@ -30,8 +30,10 @@ import hashlib
 import ipaddress
 import json
 import logging
+import os
 import re
 import socket
+import subprocess
 import sys
 import time
 from urllib.parse import urlsplit
@@ -41,13 +43,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
-from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form, Request
+from anyio import CancelScope, create_task_group, fail_after, to_thread
+from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
+from starlette.websockets import WebSocketState
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -55,13 +59,13 @@ sys.path.insert(0, str(ROOT / "src"))
 from url_pipeline.explain import predict_url, load_artifacts as load_url_artifacts  # noqa: E402
 from malware_pipeline.explain import predict_sample, load_artifacts as load_malware_artifacts  # noqa: E402
 from malware_pipeline.explain_static import predict_sample as predict_static_sample  # noqa: E402
-from url_pipeline.whois_features import get_whois_features_for_url  # noqa: E402
+from url_pipeline.whois_features import get_whois_details_for_url  # noqa: E402
 from url_pipeline.asn_features import get_asn_features  # noqa: E402
-from api.chatbot import ask_chatbot, get_model_name  # noqa: E402
+from api.chatbot import ask_chatbot  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
-from .accounts import allowed_origins, authenticate, flag, request_guard, router as account_router
+from .accounts import allowed_origins, flag, request_guard, router as account_router, workspace_identity
 from .investigations import InvestigationRoute, owned_scan, redact_target, router as investigation_router
 from .store import AnalysisResult, Session, record_activity
 
@@ -92,7 +96,7 @@ async def authorize_workspace(request, call_next):
         if path not in PUBLIC_PATHS:
             request_guard(request)
         if not public and request.method != "OPTIONS":
-            request.state.identity = await run_in_threadpool(authenticate, request)
+            request.state.identity = await run_in_threadpool(workspace_identity, request, path)
             if path in ADMIN_ACTIONS and request.state.identity.role != "admin":
                 raise HTTPException(403, "Model management requires an administrator")
         response = await call_next(request)
@@ -345,7 +349,7 @@ def health():
         "status": "ok",
         "online": True,
         "service": "CyberXAI Security Engine",
-        "features": {"dynamic_analysis": dynamic_inspection_enabled()},
+        "features": {"dynamic_analysis": dynamic_inspection_enabled(), "falcon_url_reports": falcon_reports_configured()},
         "models_present": models_present
     }
 
@@ -545,7 +549,7 @@ def url_intelligence_endpoint(
     asn_info = get_asn_features(domain)
     ip = asn_info["resolved_ip"] or None
     asn_num = asn_info["asn"] or None
-    whois_info = get_whois_features_for_url(target_url)
+    whois_info = get_whois_details_for_url(target_url)
 
     from url_pipeline.features import extract_features_row
     raw_feats = extract_features_row(target_url)
@@ -559,7 +563,7 @@ def url_intelligence_endpoint(
         "url": target_url,
         "domain": domain,
         "domain_age_days": whois_info.get("domain_age_days") if whois_info.get("whois_available") else None,
-        "whois": {},
+        "whois": {key: whois_info[key] for key in ("source", "registrar", "created_at", "expires_at") if key in whois_info},
         "network": {
             "ip": ip,
             "asn": f"AS{asn_num}" if asn_num else None,
@@ -676,7 +680,47 @@ def graph_infrastructure_endpoint(
 # ==========================================
 
 def dynamic_inspection_enabled() -> bool:
-    return flag("CYBERXAI_ENABLE_DYNAMIC_ANALYSIS") and flag("CYBERXAI_DYNAMIC_EGRESS_ISOLATED")
+    distro = os.getenv("CYBERXAI_DYNAMIC_WSL_DISTRO", "").strip()
+    return (
+        flag("CYBERXAI_ENABLE_DYNAMIC_ANALYSIS") and flag("CYBERXAI_DYNAMIC_EGRESS_ISOLATED")
+        and (sys.platform != "win32" or bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", distro)))
+    )
+
+
+def falcon_reports_configured() -> bool:
+    from url_pipeline.hybrid_analysis_client import client
+    return bool(client.api_key)
+
+
+@app.post("/api/dynamic-analysis/reports")
+def dynamic_analysis_reports(req: DynamicRequest):
+    from urllib.error import HTTPError, URLError
+    from url_pipeline.hybrid_analysis_client import client
+
+    if not client.api_key:
+        raise HTTPException(503, "Falcon Sandbox report lookup is unavailable in this deployment")
+    target = (req.url or req.target or "").strip()
+    parsed = _parse_web_target(target)
+    indicator = redact_target(target if "://" in target else f"{parsed.scheme}://{target}")
+    if not indicator or len(target) > 2048:
+        raise HTTPException(422, "Enter a URL no longer than 2,048 characters")
+    try:
+        reports = client.search_url_reports(indicator)
+    except HTTPError as error:
+        error.close()
+        if error.code in {401, 403}:
+            raise HTTPException(503, "Falcon Sandbox did not authorize URL report lookup") from None
+        if error.code == 429:
+            raise HTTPException(429, "Falcon Sandbox rate limit reached. Try again later.") from None
+        raise HTTPException(502, "Falcon Sandbox URL report lookup failed") from None
+    except (URLError, TimeoutError, ValueError):
+        raise HTTPException(502, "Falcon Sandbox URL report lookup failed") from None
+    return {
+        "status": "success" if reports else "no_matches",
+        "url": indicator,
+        "provider": "CrowdStrike Falcon Sandbox",
+        "reports": reports,
+    }
 
 
 def require_public_target(parsed):
@@ -688,6 +732,139 @@ def require_public_target(parsed):
             raise HTTPException(400, "Dynamic inspection accepts only publicly routable destinations")
     except (OSError, ValueError) as exc:
         raise HTTPException(400, "The target could not be resolved to a public destination") from exc
+
+
+def wsl_dynamic_worker_command(action: str) -> list[str] | None:
+    distro = os.getenv("CYBERXAI_DYNAMIC_WSL_DISTRO", "").strip()
+    if distro:
+        if sys.platform != "win32" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", distro):
+            raise RuntimeError("Invalid Windows WSL worker configuration")
+        script = ROOT / "scripts" / "wsl_dynamic_worker.py"
+        worker_path = f"/mnt/{script.drive[0].lower()}/{script.relative_to(script.anchor).as_posix()}"
+        return ["wsl.exe", "--distribution", distro, "--user", "root", "--exec", "/usr/bin/python3", worker_path, action]
+    return None
+
+
+def run_dynamic_inspection(target_url: str) -> dict:
+    command = wsl_dynamic_worker_command("--scan")
+    if command:
+        result = subprocess.run(
+            command,
+            input=json.dumps({"url": target_url}), capture_output=True, text=True, encoding="utf-8",
+            timeout=80, check=True,
+        )
+        return json.loads(result.stdout)
+
+    from url_pipeline.dynamic_agent import DynamicSecurityAgent
+
+    agent = DynamicSecurityAgent(timeout_sec=7)
+    try:
+        return agent.run_investigation(target_url)
+    finally:
+        agent.session.close()
+
+
+@app.websocket("/api/dynamic-analysis/preview")
+async def dynamic_analysis_preview(socket: WebSocket):
+    if socket.headers.get("origin") not in allowed_origins() or not dynamic_inspection_enabled():
+        await socket.close(code=1008)
+        return
+    try:
+        await run_in_threadpool(workspace_identity, socket, socket.url.path)
+    except HTTPException:
+        await socket.close(code=1008)
+        return
+
+    await socket.accept()
+    try:
+        with fail_after(5):
+            url = (await socket.receive_json())["url"]
+        if not isinstance(url, str) or len(url) > 4096:
+            raise ValueError("Invalid preview URL")
+        parsed = _parse_web_target(url.strip())
+        await run_in_threadpool(require_public_target, parsed)
+    except WebSocketDisconnect:
+        return
+    except (HTTPException, TimeoutError, TypeError, ValueError, KeyError) as error:
+        detail = error.detail if isinstance(error, HTTPException) else "Enter a valid public HTTP or HTTPS URL."
+        await socket.send_json({"error": detail})
+        await socket.close(code=1008)
+        return
+
+    url = url.strip()
+    target = url if "://" in url else f"{parsed.scheme}://{url}"
+    command = wsl_dynamic_worker_command("--preview") or [
+        sys.executable, str(ROOT / "src" / "url_pipeline" / "dynamic_agent.py"), "--preview",
+    ]
+
+    def stop_worker(process):
+        try:
+            process.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            process.wait(timeout=6)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        finally:
+            process.stdout.close()
+
+    def write_worker(process, message):
+        process.stdin.write(message + b"\n")
+        process.stdin.flush()
+
+    def read_frame(process):
+        header = process.stdout.read(4)
+        if not header:
+            return b""
+        size = int.from_bytes(header, "big")
+        if len(header) != 4 or not 0 < size <= 1_000_000:
+            raise OSError("Invalid screencast frame size")
+        return process.stdout.read(size)
+
+    process = None
+    try:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        await to_thread.run_sync(write_worker, process, json.dumps({"url": target}).encode("ascii"))
+
+        async with create_task_group() as tasks:
+            async def forward_input():
+                try:
+                    while True:
+                        message = await socket.receive_json()
+                        if isinstance(message, dict):
+                            payload = json.dumps(message).encode("ascii")
+                            if len(payload) <= 1024:
+                                await to_thread.run_sync(write_worker, process, payload, abandon_on_cancel=True)
+                except (WebSocketDisconnect, OSError, ValueError, KeyError):
+                    tasks.cancel_scope.cancel()
+
+            tasks.start_soon(forward_input)
+            try:
+                with fail_after(20):
+                    frame = await to_thread.run_sync(read_frame, process, abandon_on_cancel=True)
+                if not frame:
+                    await socket.send_json({"error": "The isolated browser could not open this page."})
+                while frame:
+                    await socket.send_bytes(frame)
+                    with fail_after(55):
+                        frame = await to_thread.run_sync(read_frame, process, abandon_on_cancel=True)
+                await socket.close()
+            except (WebSocketDisconnect, OSError, TimeoutError):
+                if socket.client_state is WebSocketState.CONNECTED:
+                    try:
+                        await socket.close(code=1011)
+                    except (WebSocketDisconnect, OSError):
+                        pass
+            finally:
+                tasks.cancel_scope.cancel()
+    except OSError:
+        await socket.close(code=1011)
+    finally:
+        if process is not None:
+            with CancelScope(shield=True):
+                await to_thread.run_sync(stop_worker, process)
 
 
 @app.get("/api/url/escalate")
@@ -724,8 +901,7 @@ def dynamic_analysis_start(
     parsed = _parse_web_target(target_url)
     require_public_target(parsed)
     try:
-        from url_pipeline.dynamic_agent import DynamicSecurityAgent
-        agent_data = DynamicSecurityAgent(timeout_sec=7).run_investigation(target_url)
+        agent_data = run_dynamic_inspection(target_url)
     except Exception as exc:
         logger.exception("Dynamic URL inspection failed")
         raise HTTPException(502, "Dynamic inspection could not retrieve or analyze the page") from exc
@@ -893,8 +1069,7 @@ def chat(req: ChatRequest, request: Request):
                 "top_features": saved.evidence.get("top_features", []) if saved else [],
             }
     try:
-        model = get_model_name()
-        reply = ask_chatbot(req.message.strip(), context, req.history, model_name=model)
+        reply, model = ask_chatbot(req.message.strip(), context, req.history)
     except Exception:
         logger.warning("Gemini request failed")
         with Session.begin() as db:
@@ -1019,7 +1194,7 @@ HF_MODEL_CATALOG = [
         "name": "HybridURLNet Feature Scaler",
         "category": "Deep Learning",
         "engine": "Scikit-Learn",
-        "description": "StandardScaler normalizer fitted on 45 hybrid URL tabular & WHOIS feature dimensions.",
+        "description": "StandardScaler fitted on 53 engineered URL and Abuse.ch feature dimensions.",
         "in_memory_target": "url_dl",
     },
     {

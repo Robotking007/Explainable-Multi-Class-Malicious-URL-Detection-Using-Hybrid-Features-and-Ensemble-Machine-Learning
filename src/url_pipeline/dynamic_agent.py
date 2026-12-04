@@ -10,12 +10,17 @@ Implements an autonomous multi-stage investigation agent that:
 """
 from __future__ import annotations
 
+import asyncio
+from base64 import b64decode
 import collections
 import hashlib
+import json
 import math
 import re
 import socket
 import ssl
+import struct
+import sys
 import time
 from urllib.parse import urlparse, urljoin
 from datetime import datetime, timezone
@@ -25,7 +30,8 @@ import requests
 from bs4 import BeautifulSoup
 
 try:
-    from playwright.sync_api import sync_playwright
+    from playwright.async_api import async_playwright
+    from playwright.sync_api import Error as PlaywrightError, sync_playwright
     _HAS_PLAYWRIGHT = True
 except ImportError:
     _HAS_PLAYWRIGHT = False
@@ -198,6 +204,88 @@ def _make_safe_html(raw_html: str) -> str:
     return policy + str(soup)
 
 
+async def stream_live_preview() -> None:
+    """Relay Chromium's compositor and apply input to its isolated page."""
+    reader = asyncio.StreamReader(limit=8192)
+    loop = asyncio.get_running_loop()
+    transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer)
+    try:
+        target = json.loads(await reader.readline())["url"]
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, chromium_sandbox=True)
+            try:
+                context = await browser.new_context(viewport={"width": 960, "height": 600}, accept_downloads=False)
+                page = await context.new_page()
+                page.on("popup", lambda popup: popup.close())
+                await page.goto(target, wait_until="domcontentloaded", timeout=10000)
+                await relay_live_page(page, context, reader)
+            finally:
+                await browser.close()
+    finally:
+        transport.close()
+
+
+async def relay_live_page(page, context, reader):
+    session = await context.new_cdp_session(page)
+    frames = asyncio.Queue(maxsize=1)
+
+    async def on_frame(event):
+        if frames.full():
+            frames.get_nowait()
+        frames.put_nowait(event["data"])
+        try:
+            await session.send("Page.screencastFrameAck", {"sessionId": event["sessionId"]})
+        except PlaywrightError:
+            pass
+
+    def write_frame(frame):
+        sys.stdout.buffer.write(struct.pack("!I", len(frame)) + frame)
+        sys.stdout.buffer.flush()
+
+    async def send_frames():
+        while True:
+            await asyncio.to_thread(write_frame, b64decode(await frames.get()))
+
+    async def receive_input():
+        while line := await reader.readline():
+            try:
+                event = json.loads(line)
+                action = event["type"]
+                if action in {"move", "down", "up"}:
+                    x, y = event["x"], event["y"]
+                    if not (0 <= x < 960 and 0 <= y < 600):
+                        continue
+                    await page.mouse.move(x, y)
+                    if action == "down":
+                        await page.mouse.down()
+                    elif action == "up":
+                        await page.mouse.up()
+                elif action == "wheel":
+                    delta_x = max(-1600, min(1600, event["deltaX"]))
+                    delta_y = max(-1600, min(1600, event["deltaY"]))
+                    await page.mouse.wheel(delta_x, delta_y)
+                elif action == "key":
+                    key = event["key"]
+                    if len(key) == 1:
+                        await page.keyboard.insert_text(key)
+                    elif key in {"Backspace", "Delete", "Enter", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"}:
+                        await page.keyboard.press(key)
+            except (KeyError, TypeError, ValueError, PlaywrightError):
+                continue
+
+    session.on("Page.screencastFrame", on_frame)
+    await session.send("Page.startScreencast", {"format": "jpeg", "quality": 70, "maxWidth": 960, "maxHeight": 600})
+    tasks = {asyncio.create_task(send_frames()), asyncio.create_task(receive_input())}
+    try:
+        done, _ = await asyncio.wait(tasks, timeout=45, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 class DynamicSecurityAgent:
     """
     Autonomous AI agent for live web redirection tracing, JavaScript AST/regex
@@ -224,7 +312,7 @@ class DynamicSecurityAgent:
             url = f"https://{url}"
 
         parsed_origin = urlparse(url)
-        origin_domain = parsed_origin.netloc.split(":")[0]
+        origin_domain = parsed_origin.hostname or ""
 
         agent_log.append({
             "step": 1,
@@ -254,6 +342,7 @@ class DynamicSecurityAgent:
                         ctx = browser.new_context(
                             ignore_https_errors=True,
                             accept_downloads=False,
+                            viewport={"width": 1280, "height": 800},
                             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 CyberXAI-PlaywrightDynamicAgent/2.0"
                         )
                         ctx.grant_permissions([])
@@ -355,7 +444,7 @@ class DynamicSecurityAgent:
                 raise RuntimeError("Page retrieval failed") from exc
 
         parsed_final = urlparse(final_url)
-        final_domain = parsed_final.netloc.split(":")[0].lower()
+        final_domain = parsed_final.hostname or ""
         domain_changed = bool(
             origin_domain.replace("www.", "") and final_domain.replace("www.", "")
             and origin_domain.replace("www.", "") != final_domain.replace("www.", "")
@@ -434,23 +523,37 @@ class DynamicSecurityAgent:
         })
 
         forms = soup.find_all("form")
-        has_login_form = bool(soup.find("input", {"type": "password"}))
-        form_action_external = False
-        hidden_iframes_count = 0
+        password_fields = len(soup.find_all("input", {"type": re.compile(r"^password$", re.I)}))
+        external_forms = {}
+        hidden_iframes = set()
 
-        for f in forms:
-            action = f.get("action", "")
-            if action and action.startswith("http"):
-                action_domain = urlparse(action).netloc.split(":")[0]
-                if action_domain and action_domain != final_domain:
-                    form_action_external = True
+        base_url = final_url
+        base_tag = soup.find("base", href=True)
+        if base_tag:
+            try:
+                base_url = urljoin(final_url, base_tag["href"])
+            except ValueError:
+                pass
+        for form in forms:
+            action = form.get("action", "").strip()
+            if not action:
+                continue
+            try:
+                destination = urlparse(urljoin(base_url, action))
+                hostname = destination.hostname
+            except ValueError:
+                continue
+            if destination.scheme in {"http", "https"} and hostname and hostname != final_domain:
+                external_forms[id(form)] = hostname
+        form_action_external = bool(external_forms)
 
-        for ifr in soup.find_all("iframe"):
-            style = (ifr.get("style", "") + " " + ifr.get("class", [""])[0] if isinstance(ifr.get("class"), list) else ifr.get("class", "")).lower()
-            width = ifr.get("width", "")
-            height = ifr.get("height", "")
-            if "display:none" in style or "visibility:hidden" in style or width in ("0", "1", "0px") or height in ("0", "1", "0px"):
-                hidden_iframes_count += 1
+        for iframe in soup.find_all("iframe"):
+            style = re.sub(r"\s+", "", iframe.get("style", "").lower())
+            dimensions = {iframe.get("width", ""), iframe.get("height", "")}
+            if (iframe.has_attr("hidden") or "display:none" in style or "visibility:hidden" in style
+                    or dimensions.intersection({"0", "1", "0px", "1px"})):
+                hidden_iframes.add(id(iframe))
+        hidden_iframes_count = len(hidden_iframes)
 
         title_elem = soup.find("title")
         page_title = title_elem.text.strip() if title_elem else (f"Sandbox Probe - {final_domain}")
@@ -463,7 +566,7 @@ class DynamicSecurityAgent:
         )
 
         # Build Interactive DOM Tree representation
-        dom_tree = self._build_dom_tree(soup)
+        dom_tree = self._build_dom_tree(soup, external_forms, hidden_iframes)
 
         agent_log[2]["status"] = "completed"
         agent_log[2]["summary"] = f"DOM Scan Complete: {len(forms)} forms, {hidden_iframes_count} hidden iframes. Brand Mismatch: {page_title_brand_mismatch}."
@@ -562,7 +665,7 @@ class DynamicSecurityAgent:
                 "redirect_hops_count": len(redirect_chain),
                 "scripts_analyzed": len(scripts_found),
                 "hidden_iframes_count": hidden_iframes_count,
-                "external_form_actions_count": 1 if form_action_external else 0,
+                "external_form_actions_count": len(external_forms),
                 "key_rationale": agent_decision_summary
             },
             "redirects": redirect_chain,
@@ -581,13 +684,15 @@ class DynamicSecurityAgent:
             },
             "dom_profile": {
                 "forms_count": len(forms),
-                "password_fields": 1 if has_login_form else 0,
+                "password_fields": password_fields,
                 "hidden_iframes": hidden_iframes_count,
                 "external_scripts": len([s for s in scripts_found if s.get("src")]),
                 "page_title": page_title,
                 "elements_total": len(soup.find_all()),
                 "form_action_external": form_action_external,
+                "external_form_hosts": list(dict.fromkeys(external_forms.values())),
                 "page_title_brand_mismatch": page_title_brand_mismatch,
+                "title_keywords": brand_hits,
                 "js_obfuscation_score": round(min(total_inline_entropy / 8.0, 1.0), 3),
                 "inline_script_ratio": round(len([s for s in scripts_found if not s.get("src")]) / max(len(scripts_found), 1), 2),
                 "popup_or_redirect_on_load": len(redirect_chain) > 1,
@@ -621,18 +726,19 @@ class DynamicSecurityAgent:
             }
         }
 
-    def _build_dom_tree(self, soup: BeautifulSoup) -> List[Dict[str, Any]]:
-        """Constructs an Antigravity-Style Hierarchical DOM tree structure from retrieved HTML."""
-        body = soup.find("body")
-        if not body or len(body.find_all()) < 2:
-            # Generate realistic hierarchical preview matching the detected threat status
-            return []
+    def _build_dom_tree(self, soup: BeautifulSoup, external_forms: dict[int, str], hidden_iframes: set[int]) -> List[Dict[str, Any]]:
+        """Return a bounded DOM tree with the findings attached to their elements."""
+        remaining = 250
 
         def node_to_dict(elem, depth=0):
-            if depth > 4 or elem is None or not hasattr(elem, "name") or elem.name is None:
+            nonlocal remaining
+            if depth > 7 or remaining == 0:
                 return None
+            remaining -= 1
             tag = elem.name.lower()
-            attrs = {k: str(v) for k, v in elem.attrs.items() if isinstance(v, (str, int))}
+            attrs = {key: " ".join(value)[:240] if isinstance(value, list) else str(value)[:240]
+                     for key, value in elem.attrs.items()
+                     if key in {"id", "class", "name", "role", "type", "href", "src", "action", "method", "alt", "width", "height"}}
             is_suspicious = False
             badge = None
 
@@ -641,26 +747,23 @@ class DynamicSecurityAgent:
                 if "eval" in text or "atob" in text or "debugger" in text:
                     is_suspicious = True
                     badge = "Obfuscated Dynamic Script"
-            elif tag == "form":
-                action = attrs.get("action", "")
-                if action and action.startswith("http") and domain not in action:
-                    is_suspicious = True
-                    badge = "External Form Exfiltration"
-            elif tag == "iframe":
-                style = attrs.get("style", "").lower()
-                if "none" in style or "0" in attrs.get("width", ""):
-                    is_suspicious = True
-                    badge = "Zero-Pixel Hidden iFrame"
-            elif tag == "input" and attrs.get("type") == "password":
+            elif tag == "form" and id(elem) in external_forms:
+                is_suspicious = True
+                badge = "External form destination"
+            elif tag == "iframe" and id(elem) in hidden_iframes:
+                is_suspicious = True
+                badge = "Hidden iframe"
+            elif tag == "input" and attrs.get("type", "").lower() == "password":
                 is_suspicious = True
                 badge = "Sensitive Password Field"
 
+            element_children = elem.find_all(recursive=False)
             children = []
-            for child in elem.children:
-                if hasattr(child, "name") and child.name:
-                    c_dict = node_to_dict(child, depth + 1)
-                    if c_dict:
-                        children.append(c_dict)
+            for child in element_children[:32]:
+                child_node = node_to_dict(child, depth + 1)
+                if child_node is None:
+                    break
+                children.append(child_node)
 
             res: Dict[str, Any] = {
                 "tag": tag,
@@ -670,12 +773,16 @@ class DynamicSecurityAgent:
             if badge:
                 res["threat_badge"] = badge
             if children:
-                res["children"] = children[:8]
+                res["children"] = children
+            if len(children) < len(element_children):
+                res["children_omitted"] = len(element_children) - len(children)
             elif elem.string and elem.string.strip():
                 res["text"] = elem.string.strip()[:100]
 
             return res
 
-        html_elem = soup.find("html") or body
-        root = node_to_dict(html_elem, 0)
-        return [root] if root else []
+        return [node_to_dict(soup.find("html") or soup.find("body") or soup)] if soup.find() else []
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--preview"]:
+    asyncio.run(stream_live_preview())

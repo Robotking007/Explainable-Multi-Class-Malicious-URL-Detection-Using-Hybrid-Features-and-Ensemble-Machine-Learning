@@ -1,23 +1,8 @@
-"""
-Optional chatbot panel (currently hidden in the frontend behind a flag --
-see frontend/code.html's CHATBOT_ENABLED constant). Explains a real scan
-result in plain English rather than acting as a general-purpose assistant:
-every call is grounded in the actual predicted_class/confidence/SHAP
-top_features from a genuine /api/url/predict (or malware sample) response,
-passed in by the frontend as `context`. This keeps it consistent with the
-project's "explainable" premise -- the chatbot narrates real model output,
-it doesn't invent its own verdicts.
-
-Uses Gemini (gemini-3.6-flash) via a plain HTTPS call -- no SDK dependency,
-just the REST API, since this is the only call site. The API key is read
-from .env's GEMINI_API_KEY at call time (not cached at import time), same
-handling as every other secret in this project: never logged, never sent
-anywhere except Google's endpoint, never exposed to the browser (the
-frontend only ever talks to this backend, never to Gemini directly).
-"""
+"""Gemini REST client for the CyberXAI SOC Copilot."""
 from __future__ import annotations
 
 import json
+import logging
 import os
 import urllib.error
 import urllib.request
@@ -25,9 +10,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL = "gemini-3.5-flash"
+DEFAULT_FALLBACK_MODEL = "gemini-3.1-flash-lite"
+TRANSIENT_STATUSES = {500, 502, 503, 504}
+logger = logging.getLogger(__name__)
 
 SYSTEM_PREAMBLE = (
-    "You are the CyberXAI Security Analyst Assistant powered by Google Gemini 3.5 Flash, "
+    "You are the CyberXAI Security Analyst Assistant powered by Google Gemini, "
     "embedded in an advanced Explainable AI (XAI) security dashboard for multi-class malicious URL "
     "and malware detection. You assist security operations center (SOC) analysts and researchers.\n\n"
     "Key capabilities:\n"
@@ -94,7 +82,7 @@ def ask_chatbot(
     history: list[dict] | None = None,
     *,
     model_name: str | None = None,
-) -> str:
+) -> tuple[str, str]:
     """`history` is a list of {"role": "user"|"model", "text": str} from
     earlier turns in this chat session, so follow-up questions have
     continuity without the frontend needing its own session store."""
@@ -103,11 +91,12 @@ def ask_chatbot(
         raise RuntimeError("GEMINI_API_KEY not configured in .env")
 
     model_name = model_name or get_model_name()
-    gemini_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+    fallback = os.getenv("GEMINI_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL).strip()
+    use_fallback = bool(fallback and fallback != model_name)
 
     contents = [
         {"role": "user", "parts": [{"text": SYSTEM_PREAMBLE + "\n\nActive Scan Context:\n" + _format_context(context)}]},
-        {"role": "model", "parts": [{"text": f"Understood. I am your CyberXAI Security Assistant powered by Gemini 3.5 Flash. I will evaluate queries grounded in this security telemetry."}]},
+        {"role": "model", "parts": [{"text": "I will ground my responses in the available security telemetry."}]},
     ]
     for turn in (history or [])[-10:]:
         role = "model" if turn.get("role") in ("model", "assistant") else "user"
@@ -117,19 +106,34 @@ def ask_chatbot(
     contents.append({"role": "user", "parts": [{"text": message}]})
 
     payload = json.dumps({"contents": contents}).encode()
+    try:
+        return _generate(model_name, api_key, payload, 10 if use_fallback else 25), model_name
+    except urllib.error.HTTPError as error:
+        if not use_fallback or error.code not in TRANSIENT_STATUSES:
+            raise
+        error.close()
+    except urllib.error.URLError as error:
+        if not use_fallback or not isinstance(error.reason, TimeoutError):
+            raise
+    except TimeoutError:
+        if not use_fallback:
+            raise
+    logger.info("Gemini primary is temporarily unavailable. Trying the configured fallback.")
+    return _generate(fallback, api_key, payload, 15), fallback
+
+
+def _generate(model_name: str, api_key: str, payload: bytes, timeout: int) -> str:
+    gemini_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
     req = urllib.request.Request(
         gemini_url,
         data=payload,
         headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
     )
-    try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            body = json.loads(resp.read().decode())
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode()[:300]
-        raise RuntimeError(f"Gemini API error {e.code}: {detail}") from e
-
-    try:
-        return body["candidates"][0]["content"]["parts"][0]["text"]
-    except (KeyError, IndexError):
-        raise RuntimeError(f"Unexpected Gemini response shape: {body}")
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        body = json.load(response)
+    for candidate in body.get("candidates", []):
+        parts = candidate.get("content", {}).get("parts", [])
+        text = "".join(part.get("text", "") for part in parts if not part.get("thought")).strip()
+        if text:
+            return text
+    raise RuntimeError("Gemini returned no response text")

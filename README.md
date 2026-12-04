@@ -8,6 +8,7 @@ Supported model explanations include **GradientSHAP**, **Layer-2 GAT attention**
 
 | Resource | Repository / Endpoint | Visibility |
 | :--- | :--- | :--- |
+| **Model training and evaluation** | [model.md](model.md) | Repository guide |
 | **GitHub Source Code** | [`Robotking007/Explainable-Multi-Class-Malicious-URL-Detection-Using-Hybrid-Features-and-Ensemble-Machine-Learning`](https://github.com/Robotking007/Explainable-Multi-Class-Malicious-URL-Detection-Using-Hybrid-Features-and-Ensemble-Machine-Learning) | Public |
 | **Hugging Face Model Registry** | [`siddudavant/cyberxai-models`](https://huggingface.co/siddudavant/cyberxai-models) *(31 artifacts in the sync manifest)* | **Private** (`HF_TOKEN`) |
 | **Kaggle Combined URL Corpus** | [`robotking007/cyberxai-combined-urls`](https://www.kaggle.com/datasets/robotking007/cyberxai-combined-urls) · [`siddudavant/cyberxai-combined-urls`](https://www.kaggle.com/datasets/siddudavant/cyberxai-combined-urls) | Private Compute Datasets |
@@ -17,19 +18,19 @@ Supported model explanations include **GradientSHAP**, **Layer-2 GAT attention**
 
 ## Current Project Status
 
-**Updated 1 December 2026.** The repository contains an authenticated React workbench, FastAPI service, and separate research and training pipelines.
+**Updated 4 December 2026.** The repository contains a React workbench, a FastAPI service, and local, Kaggle, and Airflow training pipelines.
 
 ### Authenticated workspace
 
-The React landing page is public. Sign in to open the Command Center, run investigations, and access your records. FastAPI authenticates analysis and reporting routes, including the legacy API aliases. Sessions use opaque tokens in HttpOnly cookies. PostgreSQL is the production database, and SQLite supports local development.
+The local React app opens the Command Center directly. FastAPI uses a dedicated workspace owner for loopback requests when local mode is enabled. Account-based API access uses opaque session tokens in HttpOnly cookies. PostgreSQL is the production database, and SQLite supports local development.
 
 | Area | Current behavior |
 | :--- | :--- |
-| Accounts | Registration, email verification, credential recovery, active sessions, password changes, preferences, export, and account deletion. Email links require SMTP. |
-| Investigations | Completed URL, host, graph, dynamic, prepared malware, and hash lookup results are saved under the authenticated account. Raw file uploads produce SHA-256 identifiers and file metadata. |
+| Account API | The backend supports registration, email verification, credential recovery, session management, preferences, export, and account deletion. Email links require SMTP. |
+| Investigations | Completed URL, host, graph, dynamic, prepared malware, and hash lookup results are saved under the active workspace owner. Raw file uploads produce SHA-256 identifiers and file metadata. |
 | Reports | Owner-scoped PDF and JSON snapshots, filtered CSV history exports, report preview, download, regeneration, and deletion. Combined reports include evidence explicitly linked to the same saved URL or file hash. |
 | Administration | Model downloads and cache reloads require the server-side administrator role. Public registration always creates a user account. |
-| Dynamic inspection | The existing browser engine is available when enabled in an isolated deployment. The frontend displays recorded observations as text and structured evidence. |
+| Dynamic inspection | Dynamic Analysis can retrieve existing CrowdStrike Falcon Sandbox reports by URL. A verified isolated deployment can inspect pages and open an interactive Chromium preview. [Windows WSL setup](#live-windows-inspection-with-a-wsl-worker) |
 
 ### Application workflows
 
@@ -40,31 +41,32 @@ The React landing page is public. Sign in to open the Command Center, run invest
 | Host intelligence and infrastructure graph | Separate endpoints provide DNS, WHOIS, and ASN enrichment and an infrastructure graph for URL analysis. [`API implementation`](src/api/main.py) | Enrichment depends on upstream lookup availability. GNN attribution requires the GNN artifacts. |
 | Dynamic URL analysis | The dedicated Dynamic Analysis workflow runs on demand and returns redirect, DOM, script-signature, and TLS observations. [`Dynamic inspection implementation`](src/url_pipeline/dynamic_agent.py) | Uses Playwright Chromium when available and falls back to HTTP retrieval. A failed inspection returns HTTP `502`. The confidence-rule helper remains available in the research module. |
 | Uploaded malware files | The upload endpoint returns `hash_only`, including SHA-256 and file size. Limits are 100 MB for CIC-MalMem-2022, 50 MB for BODMAS/EMBER, and 25 MB for MalAPI2019. [`API implementation`](src/api/main.py) | Raw-file classification requires feature extraction for the selected module. The memory and static PE sample endpoints classify prepared dataset rows when their data and models are present. The API Sequence workspace classifies prepared numeric MalAPI2019 call IDs when the existing RF, XGBoost, encoder, and TF-IDF artifacts are present. It also displays the saved evaluation. |
-| Scan history | Successful investigations are stored in the relational database and scoped to the signed-in account. The history workspace provides server-side search, filtering, pagination, and exports. [`Investigation routes`](src/api/investigations.py) | The Alembic schema upgrade is required. Old anonymous JSON and browser records are left outside account history. |
+| Scan history | Successful investigations are stored in the relational database and scoped to their workspace owner. The history workspace provides server-side search, filtering, pagination, and exports. [`Investigation routes`](src/api/investigations.py) | The Alembic schema upgrade is required. The local workspace starts with its own history. |
 | External integrations | Settings exposes model availability and cache controls. The malware workbench exposes Hybrid Analysis feed and hash lookup. The security assistant uses scan context. [`.env.example`](.env.example) | Private model retrieval requires authorized Hugging Face access. Hybrid Analysis and Gemini depend on their respective service credentials and availability. |
 
 ### Saved evaluation results
 
-These values come from the local evaluation JSON files. The URL models use different holdout sets. The WHOIS ablation measures the feature change on the same sampled corpus.
+The [model training guide](model.md) explains the datasets, feature engineering, model choices, training splits, metric definitions, per-class results, and commands for reproducing the experiments. The table includes saved local reports and the subsequent sample-grouped memory evaluation. Each URL model used its own holdout. The WHOIS ablation uses the same split for both feature configurations.
 
-| Evaluation | Held-out or sampled records | Recorded result | Local report in `reports/` |
+| Evaluation | Held-out or sampled records | Recorded result | Source |
 | :--- | ---: | :--- | :--- |
 | URLInfraGNN | 25,145 | 89.77% accuracy and 0.8947 macro F1 | `url_gnn_metrics.json` |
-| HybridURLNet | 33,526 | 89.46% accuracy and 0.8916 macro F1 | `url_dl_metrics.json` |
+| HybridURLNet | 20,000 | 91.955% accuracy and 0.9191 macro F1 | `url_dl_metrics.json` |
 | 90-feature URL ensemble | 509,421 | 84.83% accuracy and 0.8103 macro F1 | `url_module_b_metrics.json` |
 | WHOIS ablation | 4,999 | Accuracy rose from 79.20% to 81.60%. WHOIS coverage was 73.24%. | `url_whois_ablation_metrics.json` |
-| CIC-MalMem-2022 | 11,612 per task | 100.00% binary accuracy and 87.81% four-class family accuracy | `malware_module_a_dynamic_baseline_metrics.json` |
+| CIC-MalMem-2022 binary, sample-grouped | 11,584 | 99.97% accuracy, 3 false positives, 0 false negatives | [Grouped binary evaluation](model.md#grouped-binary-evaluation) |
+| CIC-MalMem-2022 four-class, historical row split | 11,612 | 87.81% accuracy and 0.8153 macro F1 | `malware_module_a_dynamic_baseline_metrics.json` |
 | BODMAS + EMBER | 146,870 internal and 199,956 external | 98.11% internal accuracy and 96.64% external accuracy | `malware_module_a_static_baseline_metrics.json` |
 | MalAPI2019 | 1,422 | 67.30% accuracy, 0.6885 macro F1, and 0.9175 macro ROC-AUC | `malware_module_a_api_sequence_metrics.json` |
 
-The latest code revision updates the Airflow and Kaggle HybridURLNet trainers so classification reports use the predictions from the same best-macro-F1 epoch as the saved weights. Both training paths drop a final batch when it contains a single training sample. [Airflow trainer](dags/tasks/model_training.py) · [Kaggle trainer](src/kaggle_kernel_train_url_dl.py)
+The recorded HybridURLNet split contains 80,000 training rows and 20,000 held-out rows. The Airflow and Kaggle trainers report predictions from the same best-macro-F1 epoch as the saved weights. That makes the held-out split part of model selection. Both trainers drop a final singleton batch for batch normalization. [Airflow trainer](dags/tasks/model_training.py) · [Kaggle trainer](src/kaggle_kernel_train_url_dl.py) · [How to read the splits](model.md#splits-validation-and-metrics)
 
 The [dataset catalog](#dataset-corpus--threat-feed-consolidation) lists the URL sources, threat feeds, enrichment caches, and malware benchmarks with record counts and acquisition links.
 
 ### Verification and remaining work
 
 - **Production-readiness audit.** The frontend build, lint, and five backend tests passed. Chrome exercised 46 route and state paths at desktop and mobile widths. Live local checks covered all three URL models and their saved explanations, the prepared memory, static PE, and API-sequence classifiers, SHA-256 identification through PDF export, and account and theme controls. The audit used SQLite. A previous PostgreSQL smoke run verified migration, registration, sign-in, file identification, dashboard counts, and PDF download.
-- **Live integrations checked December 2, 2026.** Falcon Sandbox authenticated, returned its live feed, and saved a hash lookup through the browser. Hugging Face authenticated against the private model registry and accepted creation and deletion of a temporary branch. The main branch and model artifacts were unchanged. Gemini model metadata was reachable, but generation returned HTTP 503 and the browser preserved the draft for retry. Live SMTP delivery remains unverified because the local environment has no SMTP host or sender. The HTTP inspection fallback followed a fixture redirect in a network namespace with no outbound route. Isolated Chromium execution and production egress controls remain unverified.
+- **Live integration checks.** The December 2 checks covered Falcon Sandbox feed and hash lookup, access to the private Hugging Face registry, and a loopback-only Chromium fixture. Gemini generation returned HTTP 503 during that check. Later Windows testing verified public-page inspection and interactive Chromium preview through an isolated WSL worker. [WSL setup and verification](#live-windows-inspection-with-a-wsl-worker)
 - **Model compatibility.** Across 120 fixed inputs, scikit-learn 1.9.1 matched the predicted labels produced with the respective 1.6.1 or 1.7.2 artifact versions. The largest class probability difference was about `1.79e-7`. The GNN comparison used a fixed Python hash seed because missing IP and ASN inputs use process-dependent fallback features. Changing only the hash seed changed sampled GNN class probabilities by up to `0.0015` and attention weights by up to `0.1136`. Full production parity and SHAP parity remain unverified. The current frontend lint run exits successfully with 14 warnings. CI runs workspace tests and checks Python 3.10 syntax and imports under `src/`. [CI workflow](.github/workflows/ci.yml)
 - **Fresh-clone readiness.** Check `/api/health` for local checkpoint file flags, `/api/models/hf-status` for registry and cache status, and `/api/metrics` for available evaluation reports. See [Quick Start & Usage](#quick-start--usage) for setup.
 - **Open implementation and evaluation work.** Raw-file classification needs feature extraction. A shared URL holdout is still needed for direct model comparison. Additional research directions are listed in [Conclusion & Future Work](#conclusion--future-work).
@@ -75,9 +77,9 @@ The [dataset catalog](#dataset-corpus--threat-feed-consolidation) lists the URL 
 
 Malicious URLs and evasive binary malware remain primary vectors for credential phishing, drive-by payload delivery, web defacement, and enterprise compromise. Conventional security systems suffer from three recurring limitations: *(i)* brittle blacklist reactivity and single-source dataset noise (label polarity inversions, stale captures, and heavy class imbalance), *(ii)* heavy batch-ensemble memory explosion at multi-million-URL scale alongside zero native interpretability across graph and deep neural detectors, and *(iii)* fragmented tooling that isolates static URL lexicons from underlying network infrastructure, volatile memory forensics, Portable Executable (PE) telemetry, and live DOM execution behavior.
 
-To overcome these gaps, this work presents **CyberXAI**, a unified, explainable multi-class URL and malware threat intelligence platform spanning three coordinated analytical layers. First, we engineer deterministic SQLite- and metadata-priority data consolidation pipelines merging up to **URL threat feeds and research corpora** (`13.22M` to `27.06M` deduplicated records across `benign`, `phishing`, `defacement`, and `malware`) alongside four canonical malware benchmarks (**CIC-MalMem-2022**, **BODMAS**, **EMBER-2018**, and **MalAPI2019**). Second, we design a compact `53`-feature hybrid URL vector (lexical, host, keyword, structural, information-theoretic, and live Abuse.ch IOC intelligence), a lightweight **49,224-parameter Residual Neural Network (`HybridURLNet`)**, a **15,588-parameter pure-PyTorch Heterogeneous Graph Attention Network (`URLInfraGNN`)** modeling `(URL <-> Domain <-> IP <-> ASN)` relations, and three parallel Random Forest / XGBoost malware forensics engines (**Modules A, A', A''**). Third, model-specific explainers provide **GradientSHAP**, **Layer-2 GAT edge attention ($\alpha_{ij}$)**, and **TreeSHAP**. The web app also offers on-demand **Playwright Chromium** page inspection with JavaScript signatures mapped to **MITRE ATT&CK**.
+To overcome these gaps, this work presents **CyberXAI**, a unified, explainable multi-class URL and malware threat intelligence platform spanning three coordinated analytical layers. First, we engineer deterministic SQLite- and metadata-priority data consolidation pipelines merging up to **URL threat feeds and research corpora** (`13.22M` to `27.06M` deduplicated records across `benign`, `phishing`, `defacement`, and `malware`) alongside four canonical malware benchmarks (**CIC-MalMem-2022**, **BODMAS**, **EMBER-2018**, and **MalAPI2019**). Second, we design a compact `53`-feature hybrid URL vector (lexical, host, keyword, structural, information-theoretic, and live Abuse.ch IOC intelligence), a lightweight **49,348-parameter Residual Neural Network (`HybridURLNet`)**, a **15,588-parameter pure-PyTorch Heterogeneous Graph Attention Network (`URLInfraGNN`)** modeling `(URL <-> Domain <-> IP <-> ASN)` relations, and three parallel Random Forest / XGBoost malware forensics engines (**Modules A, A', A''**). Third, model-specific explainers provide **GradientSHAP**, **Layer-2 GAT edge attention ($\alpha_{ij}$)**, and **TreeSHAP**. The web app also offers on-demand **Playwright Chromium** page inspection with JavaScript signatures mapped to **MITRE ATT&CK**.
 
-Empirically, `URLInfraGNN` and `HybridURLNet` achieve **89.77%** (`0.8947` Macro F1) and **89.46%** (`0.8916` Macro F1) multi-class accuracy—recording higher scores than the classical soft-voting runs on their respective holdout sets. A controlled `4,999`-URL ablation validates that appending live WHOIS attributes (`73.24%` lookup availability) boosts ensemble accuracy by **2.40 percentage points** (`79.20%` to `81.60%`, `+0.0269` Macro F1). Across malware binaries, **Module A** reaches **100.00% binary accuracy** (`87.81%` 4-family accuracy) on `CIC-MalMem-2022`, **Module A'** achieves **98.11%** internal (`0.9982` ROC-AUC) and **96.64%** unseen temporal external generalization (`0.9942` ROC-AUC) across `199,956` held-out `EMBER-2018` samples, and **Module A''** attains **0.9175 Macro ROC-AUC** over `MalAPI2019` API traces.
+`URLInfraGNN` recorded **89.77% accuracy** (`0.8947` macro F1), and `HybridURLNet` recorded **91.955% accuracy** (`0.9191` macro F1) on their respective holdouts. The HybridURLNet result comes from a balanced 100,000-row sample with curated benign-domain examples and a stratified row split. Related URLs can appear in both partitions. On a shared 4,999-URL sample, adding WHOIS features raised ensemble accuracy by **2.40 percentage points**, from `79.20%` to `81.60%`. Module A recorded **99.97% binary accuracy** on a sample-grouped CIC-MalMem-2022 holdout and **87.81% four-class family accuracy** on the historical row split. Module A′ recorded **98.11% internal accuracy** and **96.64% external accuracy** on `199,956` EMBER-2018 test samples. Module A″ recorded **0.9175 macro ROC-AUC** on MalAPI2019 traces. [Training and evaluation details](model.md)
 
 ### Keywords
 
@@ -87,7 +89,7 @@ Empirically, `URLInfraGNN` and `HybridURLNet` achieve **89.77%** (`0.8947` Macro
 
 ## Table of Contents
 
-[Current Project Status](#current-project-status)
+[Current Project Status](#current-project-status) · [Model training and evaluation](model.md)
 
 1. [Abstract & Keywords](#abstract)
 2. [Repository Layout](#repository-layout)
@@ -201,6 +203,7 @@ frontend/
 .github/workflows/ci.yml             GitHub Actions syntax compile + full src/ import verification gate
 docker-compose.airflow.yml           PostgreSQL + Apache Airflow 2.8.1 LocalExecutor stack
 .env.example                         Configuration template for HF, Gemini, Abuse.ch, Kaggle, and Hybrid Analysis
+model.md                            Training methods, splits, evaluation results, and reproduction commands
 ```
 
 ---
@@ -232,7 +235,7 @@ Research in automated web threat intelligence and malware triage has progressed 
 | Identified Gap in Prior Literature | How CyberXAI Explicitly Solves It |
 | :--- | :--- |
 | **Gap 1 — Cross-Corpus Label Corruption & Polarity Inversions:** Naive concatenation of public URL datasets introduces duplicates, adult-content noise, generic `"malicious"` labels, and silent `0/1` flips (e.g., `PhiUSIIL`, `harisudhan411`). | Implemented SQLite priority deduplication ([`build_combined_dataset.py`](src/url_pipeline/build_combined_dataset.py)) and `LABEL_PRIORITY`-ordered metadata enrichment ([`merge_sort_datasets.py`](src/merge_sort_datasets.py)), flipping inverted schemas, dropping `3.37M` out-of-taxonomy `adult` rows, and quarantining mislabelled noisy sets. |
-| **Gap 2 — SMOTE & TF-IDF Memory Explosion at 20M+ Scale:** Applying SMOTE [[R14]](#research-paper--benchmark-dataset-references) + dense `float64` n-grams on tens of millions of URLs exceeds `30 GB` RAM and kills classical ensemble jobs. | Replaced synthetic oversampling on large corpora with compact class-weighted streaming PyTorch architectures (`HybridURLNet`: `49,224` params; `URLInfraGNN`: `15,588` params), shrinking model footprints from `82.6 MB` to `72.3–208.4 KB` while lifting accuracy by **+4.94% to +7.92%**. |
+| **Gap 2 — SMOTE & TF-IDF Memory Explosion at 20M+ Scale:** Applying SMOTE [[R14]](#research-paper--benchmark-dataset-references) + dense `float64` n-grams on tens of millions of URLs exceeds `30 GB` RAM and kills classical ensemble jobs. | Replaced synthetic oversampling on large corpora with compact class-weighted streaming PyTorch architectures (`HybridURLNet`: `49,348` params; `URLInfraGNN`: `15,588` params), shrinking model footprints from `82.6 MB` to `72.3–208.4 KB`. Their reported accuracy exceeds the classical ensembles on separate holdouts; a shared domain-level holdout remains future work. |
 | **Gap 3 — WHOIS / ASN Rate-Limiting at Production Throughput:** Live WHOIS/DNS lookups block per-URL inference by `2–5s` and bottleneck millions of training rows [[R1]](#research-paper--benchmark-dataset-references). | Decoupled zero-network static scoring (`<0.4s` inference + GradientSHAP) from asynchronous cached live WHOIS/Cymru-ASN enrichment (`lru_cache=4096`) and validated WHOIS utility on a controlled stratified `4,999`-URL ablation (`+2.40%` accuracy). |
 | **Gap 4 — Static Obfuscation Evasion & Siloed URL/Malware Triage:** Static lexical features alone cannot spot dynamic JS redirects, ClickFix PowerShell lures, keyloggers, or malicious PE attachments. | Built on-demand **Playwright Chromium inspection (`Module C`)** and a separate research helper for confidence thresholds. The repository also includes three malware research pipelines (**Modules A, A', A''**) and Falcon Sandbox integration. |
 
@@ -250,7 +253,7 @@ flowchart LR
     U --> SANDBOX["On-demand page inspection (redirects, DOM, TLS, script signatures)"]
     B["Uploaded file"] --> HASH["SHA-256 identification"]
     D["Prepared memory, PE, or API trace features"] --> MAL["Malware research classifiers"]
-    FE --> M_DL["HybridURLNet (49,224-param ResNet)"]
+    FE --> M_DL["HybridURLNet (49,348-param ResNet)"]
     FE --> M_B["Module B Soft-Voting (RF + XGB + LR + GNB)"]
     U -->|"Live DNS + WHOIS + Cymru ASN"| GB["4-Node Star-Ego Graph (URL, Domain, IP, ASN)"]
     GB --> M_GNN["URLInfraGNN (15,588-param Pure-PyTorch GAT)"]
@@ -287,7 +290,7 @@ FastAPI exposes DNS, WHOIS, and Team Cymru ASN data through host intelligence an
 
 ### 4. Malware Forensics Pipeline (Modules A, A', A'')
 
-- **Module A — Volatile Memory Forensics ([`train_dynamic_baseline.py`](src/malware_pipeline/train_dynamic_baseline.py)):** Evaluates dual RF + XGBoost classifiers on all `55` `VolMemLyzer` features from `CIC-MalMem-2022` (`58,058` dumps; `80/20` stratified split) for both binary screening (`Benign` vs `Malware`) and 4-class family attribution (`Benign`, `Spyware`, `Trojan`, `Ransomware`).
+- **Module A — Volatile Memory Forensics ([`train_dynamic_baseline.py`](src/malware_pipeline/train_dynamic_baseline.py)):** Evaluates dual RF + XGBoost classifiers on all `55` `VolMemLyzer` features from `CIC-MalMem-2022` for binary screening (`Benign` vs `Malware`) and four-class family attribution (`Benign`, `Spyware`, `Trojan`, `Ransomware`). The binary audit uses a sample-grouped holdout, and the saved family report uses a stratified row split.
 - **Module A' — Temporal Static PE Analysis ([`train_static_baseline.py`](src/malware_pipeline/train_static_baseline.py)):** Streams `bodmas.parquet` (`134,428` samples) plus labeled `train_ember_2018_v2_features.parquet` (`599,920` labeled rows after removing `199,992` unlabeled `-1` rows) across `2,381` LIEF features (`F1..F2381`) into RF (`max_depth=16`) and GPU/hist XGBoost ensembles, evaluated both internally (`146,870` holdout) and on the temporally separated `test_ember_2018_v2_features.parquet` (`199,956` unseen binaries).
 - **Module A'' — Windows API Sequence Analysis ([`train_api_sequence_baseline.py`](src/malware_pipeline/train_api_sequence_baseline.py)):** Converts `MalAPI2019` Cuckoo trace strings (`7,107` samples) into `500` word-level `1–3` gram TF-IDF features (`~334` API opcodes) classified across 8 malware families using RF and XGBoost.
 
@@ -303,7 +306,7 @@ FastAPI exposes DNS, WHOIS, and Team Cymru ASN data through host intelligence an
 
 ## Experimental Results, Comparison Tables & Discussion
 
-This section summarizes saved experiments. The status table above identifies the results checked against local reports for this review. The 50-feature WHOIS ensemble row describes a separate historical run.
+This section summarizes saved experiments. The 50-feature WHOIS ensemble comes from a historical run. The [training guide](model.md#url-models) identifies the fitted feature sets, the current trainer defaults, and the evaluation limits for each run.
 
 ### 1. URL Classification Models Comparison
 
@@ -312,23 +315,23 @@ Four URL classification models were trained and benchmarked across the 4-class U
 | Model | Architecture | Input Feature Space | Train / Test Split | Accuracy | Macro Precision | Macro Recall | Macro F1 | Weighted F1 | Artifact Checkpoint |
 | :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | **`URLInfraGNN`** | 2-Layer Pure-PyTorch Graph Attention Network (GAT) | 45 URL + 8 Domain + 4 IP + 4 ASN node features | 85% / 15% (`25,145` test) | **89.77%** | **89.49%** | 89.45% | **0.8947** | **0.8980** | `url_gnn_model.pt` (`72.3 KB`) |
-| **`HybridURLNet`** | Tabular Residual Neural Network (Linear + BatchNorm + SiLU + Skip) | 45 static hybrid URL features | 80% / 20% (`33,526` test) | **89.46%** | 89.04% | **89.47%** | **0.8916** | **0.8953** | `url_dl_model.pt` (`208.4 KB`) |
+| **`HybridURLNet`** | Tabular Residual Neural Network (Linear + BatchNorm + SiLU + Skip) | 53 engineered URL and Abuse.ch features | `80,000` training / `20,000` held out | **91.955%** | 91.96% | **91.96%** | **0.9191** | **0.9191** | `url_dl_model.pt` |
 | **Soft-Voting Ensemble (Hybrid + WHOIS)** | RF + XGBoost + LogisticRegression + GaussianNB | 50 features (45 hybrid + 5 WHOIS) | `306,505` train / `76,627` test | **81.85%** | 83.19% | 81.52% | 0.8163 | 0.8148 | `url_voting_classifier.joblib` (`82.6 MB`) |
-| **Soft-Voting Ensemble (90-Feat Baseline)** | RF + XGBoost + LogisticRegression + GaussianNB (SMOTE-balanced) | 90 features (Top-30 engineered + 60 char n-grams) | `4,670,696` train / `509,421` test | **84.83%** | 78.32% | 87.09% | 0.8103 | 0.8455 | `reports/url_module_b_metrics.json` (Macro AUC: **0.9641**) |
+| **Soft-Voting Ensemble (90-Feat Baseline)** | RF + XGBoost + LogisticRegression + GaussianNB (SMOTE-balanced) | 90 features (Top-30 engineered + 60 char n-grams) | `4,670,696` after training-set balancing / `509,421` held out | **84.83%** | 78.32% | 87.09% | 0.8103 | 0.8455 | `reports/url_module_b_metrics.json` (Macro AUC: **0.9641**) |
 
-> The GNN and residual network recorded the highest accuracy and macro F1 in these runs. Each model used its own holdout, so performance differences may reflect sample composition as well as model architecture.
+> The GNN and residual network recorded the highest accuracy and macro F1 in these runs. Each model used its own holdout, so performance differences may reflect sample composition as well as model architecture. The current HybridURLNet training sample includes curated benign-domain URL variants, some of which can share a domain across the random row-level split; an untouched domain-level evaluation is still needed.
 
 ### 2. Per-Class URL Performance Comparison
 
-| Class | Metric | `URLInfraGNN` (`n=25,145`) | `HybridURLNet` (`n=33,526`) | Voting Ensemble 50-Feat (`n=76,627`) | Voting Ensemble 90-Feat (`n=509,421`) |
+| Class | Metric | `URLInfraGNN` (`n=25,145`) | `HybridURLNet` (`n=20,000`) | Voting Ensemble 50-Feat (`n=76,627`) | Voting Ensemble 90-Feat (`n=509,421`) |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **Benign** | Precision / Recall / **F1** | 0.8537 / 0.8712 / **0.8623** (`n=7,500`) | 0.8612 / 0.8579 / **0.8595** (`n=10,000`) | 0.6859 / 0.8058 / **0.7410** (`n=20,631`) | 0.8839 / 0.9242 / **0.9036** (`n=291,919`) |
-| **Phishing** | Precision / Recall / **F1** | 0.8956 / 0.8886 / **0.8921** (`n=5,289`) | 0.9063 / 0.8708 / **0.8882** (`n=7,051`) | 0.8429 / 0.6073 / **0.7059** (`n=19,094`) | 0.8993 / 0.6545 / **0.7576** (`n=150,594`) |
-| **Defacement** | Precision / Recall / **F1** | 0.8655 / 0.8728 / **0.8692** (`n=4,734`) | 0.8156 / 0.9173 / **0.8635** (`n=6,312`) | 0.8745 / 0.9911 / **0.9292** (`n=21,441`) | 0.6740 / 0.9583 / **0.7914** (`n=40,438`) |
-| **Malware** | Precision / Recall / **F1** | 0.9648 / 0.9454 / **0.9550** (`n=7,622`) | 0.9785 / 0.9330 / **0.9552** (`n=10,163`) | 0.9243 / 0.8568 / **0.8893** (`n=15,461`) | 0.6756 / 0.9464 / **0.7884** (`n=26,470`) |
+| **Benign** | Precision / Recall / **F1** | 0.8537 / 0.8712 / **0.8623** (`n=7,500`) | 0.8774 / 0.8344 / **0.8554** (`n=5,000`) | 0.6859 / 0.8058 / **0.7410** (`n=20,631`) | 0.8839 / 0.9242 / **0.9036** (`n=291,919`) |
+| **Phishing** | Precision / Recall / **F1** | 0.8956 / 0.8886 / **0.8921** (`n=5,289`) | 0.9068 / 0.8930 / **0.8998** (`n=5,000`) | 0.8429 / 0.6073 / **0.7059** (`n=19,094`) | 0.8993 / 0.6545 / **0.7576** (`n=150,594`) |
+| **Defacement** | Precision / Recall / **F1** | 0.8655 / 0.8728 / **0.8692** (`n=4,734`) | 0.8958 / 0.9610 / **0.9272** (`n=5,000`) | 0.8745 / 0.9911 / **0.9292** (`n=21,441`) | 0.6740 / 0.9583 / **0.7914** (`n=40,438`) |
+| **Malware** | Precision / Recall / **F1** | 0.9648 / 0.9454 / **0.9550** (`n=7,622`) | 0.9984 / 0.9898 / **0.9941** (`n=5,000`) | 0.9243 / 0.8568 / **0.8893** (`n=15,461`) | 0.6756 / 0.9464 / **0.7884** (`n=26,470`) |
 
 Error rates recorded for the 90-feature baseline (`reports/url_module_b_metrics.json`):
-- **False Negative Rate (FNR):** Benign `7.58%` | Defacement `4.17%` | Malware `5.36%` | Phishing `34.55%` *(significantly mitigated by `URLInfraGNN` and `HybridURLNet`, which raised Phishing recall from `65.45%` to `88.86%` and `87.08%`, respectively)*
+- **False Negative Rate (FNR):** Benign `7.58%` | Defacement `4.17%` | Malware `5.36%` | Phishing `34.55%`
 - **False Positive Rate (FPR):** Benign `16.30%` | Defacement `4.00%` | Malware `2.49%` | Phishing `3.08%`
 
 ### 3. WHOIS Feature Ablation Study Comparison
@@ -339,17 +342,20 @@ Evaluated via [`src/url_pipeline/run_whois_ablation.py`](src/url_pipeline/run_wh
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Static Hybrid Features Only (Without WHOIS)** | 4,999 | 79.20% | 0.7939 | 0.7719 | 0.7740 | 0.9154 |
 | **Static Hybrid + 5 Live WHOIS Features (With WHOIS)** | 4,999 | **81.60%** | **0.8239** | **0.7978** | **0.8008** | **0.9327** |
-| **Absolute Improvement ($\Delta$)** | — | **+2.40%** | **+0.0300** | **+0.0259** | **+0.0269** | **+0.0173** |
+| **Absolute Improvement ($\Delta$)** | — | **+2.40 percentage points** | **+0.0300** | **+0.0259** | **+0.0269** | **+0.0173** |
 
 ### 4. Malware Analysis Modules Comparison (Module A, A', A'')
 
 | Module | Task & Dataset | Model Pair | Feature Space | Train / Test Split | Accuracy | Macro / Binary F1 | ROC-AUC | FNR / FPR |
 | :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Module A (Binary)** | Benign vs. Malware (`Obfuscated-MalMem2022`) | RF + XGBoost | 55 Volatility memory forensics stats | `46,446` train / `11,612` test | **100.00%** | **1.0000** | **1.0000** | `0.00%` / `0.00%` |
-| **Module A (Multiclass)** | 4-Class Family (`Benign`, `Spyware`, `Trojan`, `Ransomware`) | RF + XGBoost | 55 Volatility memory forensics stats | `46,446` train / `11,612` test | **87.81%** | **0.8153** *(Weighted: 0.8779)* | **0.9729** | Class-dependent (see below) |
-| **Module A' (Internal)** | Static PE Binary (`BODMAS` 134,428 + `EMBER` 599,920) | RF (`max_depth=16`) + XGBoost | 2,381 EMBER PE static features (`F1..F2381`) | `734,348` pool / `146,870` holdout | **98.11%** | **0.9805** | **0.9982** | `2.29%` / `1.52%` |
+| **Module A (Binary, sample-grouped)** | Benign vs. Malware (`Obfuscated-MalMem2022`) | RF + XGBoost | 55 Volatility memory forensics stats | `46,044` train / `11,584` holdout | **99.97%** | **0.9997 macro** | **0.9999997** | `0.00%` / `0.05%` |
+| **Module A (Binary, historical row split)** | Benign vs. Malware (`Obfuscated-MalMem2022`) | RF + XGBoost | 55 Volatility memory forensics stats | `46,446` train / `11,612` test | **100.00%** | **1.0000** | **1.0000** | `0.00%` / `0.00%` |
+| **Module A (Multiclass, historical row split)** | 4-Class Family (`Benign`, `Spyware`, `Trojan`, `Ransomware`) | RF + XGBoost | 55 Volatility memory forensics stats | `46,446` train / `11,612` test | **87.81%** | **0.8153** *(Weighted: 0.8779)* | **0.9729** | Class-dependent (see below) |
+| **Module A' (Internal)** | Static PE Binary (`BODMAS` 134,428 + `EMBER` 599,920) | RF (`max_depth=16`) + XGBoost | 2,381 EMBER PE static features (`F1..F2381`) | `587,478` train / `146,870` holdout | **98.11%** | **0.9805** | **0.9982** | `2.29%` / `1.52%` |
 | **Module A' (External)** | Unseen External Holdout (`test_ember_2018_v2`) | RF (`max_depth=16`) + XGBoost | 2,381 EMBER PE static features (`F1..F2381`) | `199,956` unseen external samples | **96.64%** | **0.9664** | **0.9942** | `3.39%` / `3.32%` |
 | **Module A'' (API Seq)** | 8-Family Malware Classification (`MalAPI2019`) | RF + XGBoost | 500 word-level 1–3 gram TF-IDF API calls | `5,685` train / `1,422` test | **67.30%** | **0.6885** *(Weighted: 0.6743)* | **0.9175** | Class-dependent (see below) |
+
+The grouped binary rerun kept known malware sample IDs and identical feature rows in one partition and excluded 430 malware rows with unverifiable IDs. Its three errors were benign rows flagged as malware. The historical 100.00% row split shared malware sample IDs across partitions. Cross-environment generalization remains unverified because both evaluations use CIC-MalMem-2022. [Grouped evaluation and follow-up checks](model.md#grouped-binary-evaluation)
 
 ### 5. Malware Per-Class Family Breakdown
 
@@ -377,16 +383,11 @@ Evaluated via [`src/url_pipeline/run_whois_ablation.py`](src/url_pipeline/run_wh
 
 ### 6. Analytical Discussion & Error Analysis
 
-1. **Neural Structural & Residual Gain Over Classical Ensembles (`+4.94%` to `+7.92%` Accuracy):**
-   The reported phishing false-negative rates were **11.14%** for URLInfraGNN, **12.92%** for HybridURLNet, and **34.55%** for the 90-feature ensemble on their respective holdouts. A shared holdout is needed to measure how much of that difference is attributable to the models. The reported neural checkpoints are smaller than the serialized voting ensemble.
-2. **Infrastructure Context Separation (`URLInfraGNN` vs. `HybridURLNet`):**
-   Although both models share the same `45`-dimensional core URL schema, coupling `(URL <-> Domain <-> IP <-> ASN)` nodes in `URLInfraGNN` raises **Macro Precision** (`89.04% -> 89.49%`), **Defacement F1** (`0.8635 -> 0.8692`), and **Phishing F1** (`0.8882 -> 0.8921`) because credential phishing and web defacement campaigns cluster systematically within specific registrar TLD patterns and bulletproof hosting ASNs.
-3. **Why Live WHOIS Yields `+2.40%` Accuracy (`+0.0269` Macro F1) on `n=4,999`:**
-   In our controlled reproduction of Khedekar & Pawar (2026) [[R1]](#research-paper--benchmark-dataset-references), appending live WHOIS attributes improved accuracy from `79.20%` to **`81.60%`** and Macro ROC-AUC from `0.9154` to **`0.9327`** (even with only `73.24%` registrar availability). Rather than degrading predictions, `whois_available = 0` acts as a high-signal indicator for transient or unregistered phishing domains—consistent with why WHOIS enrichment must remain decoupled into asynchronous live lookups (`lru_cache`) rather than blocking multi-million-row batch training.
-4. **Cross-Vintage Generalization in Static PE Malware (`Module A'`):**
-   Training jointly across `BODMAS + EMBER-2018 Train` (`734,348` samples) yields **98.11%** internal accuracy (`0.9982` ROC-AUC) and sustains **96.64%** accuracy (**0.9942 ROC-AUC**) on the temporally disjoint `199,956`-sample `test_ember_2018_v2_features.parquet` set (a mild `-1.47%` concept-drift drop), demonstrating strong invariance across unseen Windows binaries.
-5. **Memory Forensics vs. API Trace Granularity (`Module A` vs. `Module A''`):**
-   On `CIC-MalMem-2022`, **Module A** separates benign vs. malicious memory dumps at **100.00% F1**, while 4-class family discrimination reaches `87.81%` accuracy (`Spyware: 0.7921`, `Trojan: 0.7374`, `Ransomware: 0.7316` F1) driven quantitatively by `svcscan.nservices` and `handles.avg_handles_per_proc` TreeSHAP attributions. Conversely, **Module A''** (`MalAPI2019`, `67.30%` accuracy / `0.9175` Macro ROC-AUC) reveals strong separability for visually distinct families (`Adware: 0.8951` F1, `Virus: 0.8672` F1) alongside expected behavioral overlap between generic `Trojan` (`0.4878` F1) and `Backdoor`/`Spyware` (`0.6432`/`0.5586` F1)—both sharing identical Windows persistence/injection API patterns (`CreateProcess`, `RegSetValueEx`) and lacking a benign baseline in `MalAPI2019`.
+1. **Phishing recall across URL experiments.** The reported phishing false-negative rates were **11.14%** for URLInfraGNN, **10.70%** for HybridURLNet, and **34.55%** for the 90-feature ensemble. A shared holdout would help quantify how much of the difference comes from the models and how much comes from sample composition.
+2. **Infrastructure and URL features.** URLInfraGNN combines URL, domain, IP, and ASN nodes. HybridURLNet uses URL features and Abuse.ch signals. Their recorded cohorts differ, so a controlled graph-feature ablation on shared rows is needed to measure the contribution of infrastructure context. Both current GNN trainers fit the scaler before the split. [URL training and evaluation](model.md#url-models)
+3. **WHOIS feature ablation.** On the shared 4,999-URL sample, adding WHOIS moved accuracy from **79.20%** to **81.60%** and macro ROC-AUC from **0.9154** to **0.9327**. WHOIS lookups succeeded for **73.24%** of the sample. The experiment measures the effect of the five WHOIS features as a group. [Ablation design](model.md#controlled-whois-ablation)
+4. **Static PE external holdout.** The model pair trained on **587,478** rows drawn from the BODMAS and labeled EMBER training pool. Accuracy was **98.11%** on the internal holdout and **96.64%** on the separate **199,956-row** EMBER test partition. False-positive and false-negative rates both increased on the external partition. [Static PE splits](model.md#module-a--static-pe-classification)
+5. **Malware family classification.** The CIC-MalMem-2022 family task recorded **0.8153 macro F1**, with ransomware at **0.7316 F1**. MalAPI2019 recorded **0.6885 macro F1**, with adware at **0.8951** and trojan at **0.4878**. The scores describe different feature sources and family taxonomies. [Malware training and results](model.md#malware-models)
 
 ---
 
@@ -458,7 +459,7 @@ Extracted via Mozilla's Public Suffix List (`tldextract`) to separate `subdomain
 | # | Feature Name | Type | Keyword Dictionary | Security Rationale |
 | :---: | :--- | :---: | :--- | :--- |
 | 27 | `phish_keyword_count` | Int | 13 terms: `login`, `signin`, `account`, `verify`, `secure`, `update`, `confirm`, `banking`, `webscr`, `password`, `credential`, `suspend`, `urgent` | Detects social-engineering urgency and credential-capture terms in URLs. |
-| 28 | `brand_keyword_count` | Int | 12 brands: `paypal`, `amazon`, `apple`, `google`, `microsoft`, `facebook`, `netflix`, `bank`, `instagram`, `whatsapp`, `outlook`, `icloud` | Measures unauthorized brand references anywhere across host, path, or query string. |
+| 28 | `brand_keyword_count` | Int | 12 brands: `paypal`, `amazon`, `apple`, `google`, `microsoft`, `facebook`, `netflix`, `bank`, `instagram`, `whatsapp`, `outlook`, `icloud` | Counts brand references in the path, query, or fragment; hostname impersonation is measured separately by the host-brand features. |
 | 29 | `action_keyword_count` | Int | 7 terms: `download`, `install`, `click`, `free`, `gift`, `bonus`, `win` | Flags coercive call-to-action triggers common in drive-by downloads and scam/defacement lures. |
 | 30 | `sensitive_keyword_count` | Int | 6 terms: `ssn`, `creditcard`, `cvv`, `otp`, `pin`, `wallet` | Identifies high-value financial and PII credential harvesting targets. |
 
@@ -555,7 +556,7 @@ The dashboard calls [`src/url_pipeline/dynamic_agent.py`](src/url_pipeline/dynam
 1. **Multi-Hop Redirection & Isolation (`Chromium` via Playwright, with Requests fallback):**
    - `accept_downloads=False`, `grant_permissions([])`, hard timeouts, `try/finally` browser cleanup, document-only redirect hop tracking, cross-domain jump flagging, and `domain_changed`.
 2. **DOM Structural & Visual Evasion Telemetry (Table 6.2):**
-   - `forms_count`, `password_fields`, `form_action_external` (credential exfiltration to foreign origin), `hidden_iframes` (`display:none`, `visibility:hidden`, or `0/1px`), `external_scripts`, `inline_script_ratio`, `js_obfuscation_score` (normalized inline Shannon entropy), `page_title_brand_mismatch`, `popup_or_redirect_on_load`, `screenshot_perceptual_hash` (`pHash` / MD5 anchor), and disarmed `safe_html` (neutralizes `<script>` and `on*` handlers for safe iframe preview).
+   - The API reports form and password-field counts, external form hosts, hidden iframes, external scripts, inline script ratio, normalized inline Shannon entropy, and page-title keywords. Live preview opens a separate isolated Chromium session and relays its screencast plus user input over WebSocket. The session lasts up to 45 seconds. Hosted reverse proxies must forward WebSocket upgrades for `/api/dynamic-analysis/preview`.
 3. **Cryptographic TLS/SSL Handshake Inspection (`check_ssl_certificate`):**
    - Opens an `ssl.create_default_context()` TCP/TLS socket to extract real certificate `issuer`, `subject`, `tls_version` (`TLSv1.3`/`TLSv1.2`), and detects expired, self-signed, or plaintext HTTP endpoints.
 4. **8 MITRE ATT&CK-Mapped JavaScript Threat Signatures (`MALICIOUS_JS_PATTERNS`):**
@@ -598,7 +599,7 @@ Built with **React 19**, **Vite 8**, **Tailwind CSS 3**, **ReactFlow**, **Rechar
 | **Falcon Sandbox** | `/malware/falcon` | Configured Hybrid Analysis feed and hash lookup. A hash lookup shares the identifier with the external provider. |
 | **Preferences and report preview** | `/profile/preferences`, `/reports/:id` | Account defaults and an owner-scoped document view with download |
 | **Infrastructure Graph** | `/infrastructure-graph` | Interactive ReactFlow spatial topology (`URL -> Domain -> IP -> ASN` + `TLS Certificate`) powered by `URLInfraGNN` |
-| **Dynamic Analysis Sandbox** | `/dynamic-analysis` | Inspection stage stepper, Autonomous AI Agent reasoning timeline, MITRE-mapped JavaScript signatures, Playwright DOM telemetry matrix, interactive DOM tree inspector, multi-mode sanitized web viewport (`Render` / `Mockup` / `Source`), redirect hops, TLS verification |
+| **Dynamic Analysis Sandbox** | `/dynamic-analysis` | Inspection stages, MITRE-mapped JavaScript signatures, DOM telemetry and captured HTML, live isolated Chromium preview, redirect hops, TLS verification |
 | **Explainable AI (XAI)** | `/explainable-ai` | Model and method labels, prediction summary, and feature or graph attention attributions for a URL or saved URL scan |
 | **Scan History** | `/scan-history` | Persistent search, risk/type filtering, pagination, slide-over inspection drawer, CSV telemetry export |
 | **AI Security Assistant** | `/security-assistant` + Floating Widget | Full-page SOC copilot + persistent floating widget backed by **Google Gemini 3.5 Flash** and grounded in active scan telemetry |
@@ -631,7 +632,7 @@ Built with **React 19**, **Vite 8**, **Tailwind CSS 3**, **ReactFlow**, **Rechar
 ### 4. External Threat Intelligence & AI Services
 
 - **CrowdStrike Falcon Sandbox (Hybrid Analysis API v2)** ([`src/url_pipeline/hybrid_analysis_client.py`](src/url_pipeline/hybrid_analysis_client.py)): Verifies API key/quota, streams live global detonation feeds (`GET feed/latest`), queries multi-engine AV reports by SHA-256 (`GET overview/{sha256}/summary`), and lists guest OS environments (`GET system/environments`).
-- **Google Gemini 3.5 Flash SOC Copilot** ([`src/api/chatbot.py`](src/api/chatbot.py)): Configurable via `GEMINI_API_KEY` and `GEMINI_MODEL` (default `gemini-3.5-flash`) with multi-turn conversation history and scan telemetry. The API returns HTTP `503` when Gemini is unavailable.
+- **Google Gemini SOC Copilot.** Configure the API key with `GEMINI_API_KEY` and the primary model with `GEMINI_MODEL`. On a temporary provider error or timeout, the API can retry with `GEMINI_FALLBACK_MODEL`, which defaults to `gemini-3.1-flash-lite`. Set that variable to an empty value to disable the fallback. Copilot displays the serving model alongside each reply. [Copilot client](src/api/chatbot.py)
 
 ---
 
@@ -721,7 +722,7 @@ The download scripts also list [Samah Malicious URLs](https://www.kaggle.com/dat
 
 | Module | Dataset File (`Dataset/`) | Upstream Repository / Source | Schema & Class Distribution | Status in CyberXAI |
 | :--- | :--- | :--- | :--- | :--- |
-| **Module A (Dynamic Mem)** | `Obfuscated-MalMem2022.parquet` (`4.26 MB`) | [UNB CIC-MalMem-2022](https://www.unb.ca/cic/datasets/malmem-2022.html) (Carrier et al., ICISSP 2022) | **58,058 rows**, 55 Volatility features: `Benign` (`29,227`), `Spyware` (`9,815`), `Ransomware` (`9,529`), `Trojan` (`9,487`) | **Active** (`46,446` train / `11,612` test) |
+| **Module A (Dynamic Mem)** | `Obfuscated-MalMem2022.parquet` (`4.26 MB`) | [UNB CIC-MalMem-2022](https://www.unb.ca/cic/datasets/malmem-2022.html) (Carrier et al., ICISSP 2022) | **58,058 rows**, 55 Volatility features: `Benign` (`29,227`), `Spyware` (`9,815`), `Ransomware` (`9,529`), `Trojan` (`9,487`) | Historical row split of `46,446` train / `11,612` test. Grouped binary split of `46,044` train / `11,584` test after ID filtering. |
 | **BODMAS (Module A')** | `bodmas.parquet` | [BODMAS project and downloads](https://whyisyoung.github.io/BODMAS/) · [Source repository](https://github.com/whyisyoung/BODMAS) | **134,428 rows** (`77,138` benign, `57,290` malware) with `2,381` PE features | Included in the `734,348`-record labeled training pool |
 | **EMBER 2018 v2 train (Module A')** | `train_ember_2018_v2_features.parquet` | [EMBER release and downloads](https://github.com/elastic/ember#download) | **799,912 rows** (`299,991` benign, `299,929` malware, `199,992` unlabeled) with `2,381` PE features | `599,920` labeled rows included in the training pool. BODMAS and EMBER train together yielded `587,478` training and `146,870` internal holdout records. |
 | **EMBER 2018 v2 test (Module A')** | `test_ember_2018_v2_features.parquet` | [EMBER release and downloads](https://github.com/elastic/ember#download) | **199,956 rows** (`99,985` benign, `99,971` malware) | External holdout (`96.64%` accuracy and `0.9942` ROC-AUC) |
@@ -766,7 +767,7 @@ The [sync script](scripts/sync_all_models_to_hf.py) lists 31 checkpoints, prepro
 
 ## MLOps, CI/CD, Kaggle Cloud Compute & Green Computing
 
-- **Apache Airflow MLOps DAG ([`dags/cyberxai_ml_training_dag.py`](dags/cyberxai_ml_training_dag.py), [`docker-compose.airflow.yml`](docker-compose.airflow.yml)):** 5-stage pipeline `validate_dataset >> extract_hybrid_features >> train_hybridurlnet_model >> evaluate_and_quality_gate >> deploy_to_huggingface_hub` backed by PostgreSQL 15 + `LocalExecutor`, plus standalone Python execution when no Airflow daemon is running.
+- **Apache Airflow MLOps DAG.** The on-demand workflow validates inputs, extracts features, trains HybridURLNet, checks accuracy and macro F1, and synchronizes approved artifacts to Hugging Face. The configured DAG gate requires at least 82% accuracy and 0.78 macro F1. The standalone runner has its own settings. [DAG configuration](dags/cyberxai_ml_training_dag.py) · [Reproduction guide](model.md#reproducing-a-training-run)
 - **GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** Byte-compiles every file in `src/` and verifies `importlib.import_module()` succeeds across every module on Python 3.10.
 - **Kaggle Cloud Training & Multi-Account Rotation (`src/kaggle_*.py`):** Supports rotating tokens (`access_token`, `access_token_2`, `access_token_3`) for GPU training of `HybridURLNet`, `URLInfraGNN`, URL+WHOIS Ensemble, static/dynamic/API-sequence malware models, and bulk WHOIS/ASN enrichment (`11.7M` unique domains covered for ASN, `~998k` domains cached for WHOIS).
 - **Green Computing & OOM Elimination:**
@@ -791,6 +792,8 @@ python -m playwright install chromium
 
 Set `HF_TOKEN` for private model downloads, `GEMINI_API_KEY` for the assistant, and `HYBRID_ANALYSIS_API_KEY` for Falcon Sandbox lookups. Configure `ABUSE_CH_AUTH_KEY` for authenticated feed downloads and Kaggle tokens for cloud training. [Configuration template](.env.example)
 
+Set `WHOISXML_API_KEY` for interactive domain registration lookups. Host Intelligence displays the provider, registrar, and registration dates when available. The API sends the registered domain and uses direct WHOIS as a fallback.
+
 ### 2. Launch FastAPI & Check Model Availability
 
 ```bash
@@ -807,21 +810,53 @@ Use `http://127.0.0.1:8000/docs` to inspect the API and `/api/health` to check l
 cd frontend
 npm ci
 npm run dev
-# Open http://127.0.0.1:5173 and register an account
+# Open http://127.0.0.1:5173
 ```
 
 Vite proxies `/api` to `http://127.0.0.1:8000` by default. Set `CYBERXAI_DEV_API` before starting Vite to select another local backend. In production, serve `frontend/dist` with a single-page-app fallback and proxy `/api` to FastAPI on the same HTTPS origin. [Frontend proxy configuration](frontend/vite.config.js)
 
+Set `CYBERXAI_LOCAL_WORKSPACE=true` in `.env` to open the Command Center without signing in. Use loopback addresses for the frontend and API. Local investigations and preferences use a dedicated workspace record in the database.
+
 ### 4. Deployment, database migration, and retention
 
 - **Production database.** Set `CYBERXAI_DATABASE_URL` to a PostgreSQL URL using the `postgresql+psycopg` driver. Provision and back up that database, then run `python -m alembic upgrade head` with the same environment as the API.
-- **Session and email configuration.** Set `CYBERXAI_FRONTEND_ORIGIN` to the HTTPS frontend origin and restrict `CYBERXAI_ALLOWED_ORIGINS` to deployment origins. Enable `CYBERXAI_SECURE_COOKIES` and `CYBERXAI_REQUIRE_VERIFIED`. Configure SMTP with STARTTLS or implicit TLS before registration or password recovery. The checked-in env template uses local development settings. [Environment template](.env.example)
+- **Session and email configuration.** Set `CYBERXAI_LOCAL_WORKSPACE=false` for hosted deployments. Set `CYBERXAI_FRONTEND_ORIGIN` to the HTTPS frontend origin and restrict `CYBERXAI_ALLOWED_ORIGINS` to deployment origins. Enable `CYBERXAI_SECURE_COOKIES` and `CYBERXAI_REQUIRE_VERIFIED`. The account API supports session authentication. Configure SMTP with STARTTLS or implicit TLS if using its registration or password recovery endpoints. [Environment template](.env.example)
 - **Legacy history.** Keep `reports/scan_history.json` as an offline archive. It has no trustworthy account identifiers, so the database migration leaves it untouched. Resolve ownership from verified records before any operator-managed import. Browser-only history is excluded from the new workspace.
 - **Retention.** Schedule `python -m src.api.maintenance` with the deployment environment to apply per-account retention and remove expired credentials. Account and investigation deletion cascade to related stored records.
-- **Dynamic analysis.** Live inspection requires `CYBERXAI_ENABLE_DYNAMIC_ANALYSIS=true` and `CYBERXAI_DYNAMIC_EGRESS_ISOLATED=true`. Set the isolation flag after the deployment enforces outbound restrictions for the browser, its subresources, redirects, and the HTTP fallback. The API checks that the initial target resolves to publicly routable addresses. The authenticated UI uses structured evidence and never embeds the remote page.
+- **Dynamic analysis.** With `HYBRID_ANALYSIS_API_KEY` configured, **Find Falcon reports** retrieves existing provider results using the URL without query parameters or fragments. Successful matches are saved to Scan History as provider evidence. Fresh browser inspection requires `CYBERXAI_ENABLE_DYNAMIC_ANALYSIS=true` and `CYBERXAI_DYNAMIC_EGRESS_ISOLATED=true`. Set the isolation flag after the deployment enforces outbound restrictions for the browser, its subresources, redirects, and the HTTP fallback. The API checks that the initial target resolves to publicly routable addresses. The authenticated UI uses structured evidence and never embeds the remote page.
+
+### Isolated Chromium check on WSL
+
+The [fixture launcher](scripts/verify_isolated_chromium.py) creates a temporary Linux container with a private filesystem, PID namespace, and loopback-only network. It runs Chromium as an unprivileged user and checks that the inspection engine follows a local redirect and executes JavaScript with Chromium's sandbox enabled. The container exits after the check and exposes no ports.
+
+Run this from the repository in PowerShell to reuse the verification dependencies installed in the local Ubuntu WSL instance:
+
+```powershell
+$launcher = (Resolve-Path 'scripts/verify_isolated_chromium.py').Path
+$linuxPath = (wsl.exe -d Ubuntu-24.04 --exec wslpath -a $launcher).Trim()
+wsl.exe -d Ubuntu-24.04 --user root --exec python3 $linuxPath /tmp/cyberxai-egress-verify/lib/python3.12/site-packages /tmp/cyberxai-egress-browsers --extra-libs /tmp/cyberxai-egress-libs/usr/lib/x86_64-linux-gnu
+```
+
+For another Linux environment, pass the site-packages directory containing Python 3.12 Playwright, requests, and Beautiful Soup, plus the matching Playwright browser directory. Supply `--extra-libs` if Chromium needs shared libraries outside the system library path. This fixture check leaves the main API configuration unchanged.
+
+### Live Windows inspection with a WSL worker
+
+The Windows API can run inspections in a disposable Ubuntu WSL namespace. Install `nftables` and `slirp4netns` in WSL and use the same `/tmp` dependency directories as the fixture above. The worker loads its firewall before bringing up networking. It permits public IPv4 HTTP/HTTPS and DNS via the namespace's virtual resolver. It blocks IPv6 and private IPv4 traffic and inherits no application credentials. Networks that route internal services over public address ranges need additional egress restrictions for those ranges.
+
+From the repository root in PowerShell, verify the worker before enabling it:
+
+```powershell
+$repo = (Get-Location).Path
+$linuxRepo = '/mnt/' + $repo.Substring(0,1).ToLowerInvariant() + $repo.Substring(2).Replace('\','/')
+wsl.exe -d Ubuntu-24.04 --user root --exec python3 "$linuxRepo/scripts/wsl_dynamic_worker.py" --verify
+```
+
+After verification passes, set `CYBERXAI_DYNAMIC_WSL_DISTRO=Ubuntu-24.04`, `CYBERXAI_ENABLE_DYNAMIC_ANALYSIS=true`, and `CYBERXAI_DYNAMIC_EGRESS_ISOLATED=true` in `.env`. Restart the Windows API. The API starts a fresh filtered worker for each inspection. Reinstall the WSL dependencies if the `/tmp` directories are cleared.
 - **Verification.** Install pytest and httpx, then run `python -m pytest tests/test_workspace.py`. Use `python -m alembic check` to validate the current database schema against the ORM.
 
 ### 5. CLI Inference, Training & MLOps Commands
+
+For the complete set of trainers, expected inputs, split settings, and artifacts, see [Reproducing a training run](model.md#reproducing-a-training-run). The local trainers can write to the model and report paths the workbench uses. Run experiments from a separate checkout if the running app should keep its current checkpoints.
 
 ```bash
 # URL inference + GradientSHAP explanation
@@ -848,7 +883,7 @@ docker compose -f docker-compose.airflow.yml up -d
 
 ### Key Conclusions
 
-The saved URL experiments record 89.77% accuracy for URLInfraGNN and 89.46% for HybridURLNet on their respective holdouts. The controlled WHOIS ablation raised accuracy by 2.40 percentage points. For malware, BODMAS/EMBER recorded 96.64% accuracy on the external EMBER test set, and CIC-MalMem-2022 recorded 100.00% binary accuracy on its held-out feature rows. The analyst workbench combines URL classification and explanations with host intelligence, on-demand page inspection, and SHA-256 file identification.
+The saved URL experiments record **89.77%** accuracy for URLInfraGNN and **91.955%** for HybridURLNet on their respective holdouts. The HybridURLNet score comes from a 100,000-row sample with curated benign-domain examples. A shared domain-grouped test would support a stronger comparison. The controlled WHOIS ablation raised accuracy by **2.40 percentage points**. For malware, BODMAS/EMBER recorded **96.64%** accuracy on the external EMBER test set, and CIC-MalMem-2022 recorded **99.97% binary accuracy** on its sample-grouped holdout, with three benign rows flagged as malware. [Evaluation limitations](model.md#limitations-and-stronger-evaluations)
 
 ### Limitations & Future Research Directions
 
@@ -917,7 +952,7 @@ All academic methods, benchmark datasets, and threat-intelligence protocols impl
   - **Relevance to CyberXAI:** Directly inspires the masked self-attention graph layer (`GraphAttentionLayer`) inside [`URLInfraGNN`](src/url_pipeline/gnn_model.py), enabling inductive classification across unseen `(URL <-> Domain <-> IP <-> ASN)` topologies in pure PyTorch and surfacing Layer-2 edge attention weights $\alpha_{ij}$ for infrastructure explainability.
 - **[R10]** He, K., Zhang, X., Ren, S., & Sun, J. (2016). *Deep Residual Learning for Image Recognition*. **IEEE Conference on Computer Vision and Pattern Recognition (CVPR 2016)**. [`arXiv:1512.03385`](https://arxiv.org/abs/1512.03385).
 - **[R11]** Gorishniy, Y., Rubachev, I., Khrulkov, V., & Babenko, A. (2021). *Revisiting Deep Learning Models for Tabular Data*. **Advances in Neural Information Processing Systems (NeurIPS 2021)**. [`arXiv:2106.11959`](https://arxiv.org/abs/2106.11959).
-  - **Relevance to CyberXAI ([R10] + [R11]):** Demonstrates that residual tabular MLP blocks (`BatchNorm1d -> SiLU -> Dropout -> Residual Skip`) match or surpass specialized tabular architectures while competing cleanly with GBDTs — realized in CyberXAI's `49,224`-parameter [`HybridURLNet`](src/url_pipeline/dl_model.py) checkpoint (`url_dl_model.pt`).
+  - **Relevance to CyberXAI ([R10] + [R11]):** Demonstrates that residual tabular MLP blocks (`BatchNorm1d -> SiLU -> Dropout -> Residual Skip`) match or surpass specialized tabular architectures while competing cleanly with GBDTs — realized in CyberXAI's `49,348`-parameter [`HybridURLNet`](src/url_pipeline/dl_model.py) checkpoint (`url_dl_model.pt`).
 - **[R12]** Breiman, L. (2001). *Random Forests*. **Machine Learning**, 45(1), 5–32. DOI: [`10.1023/A:1010933404324`](https://doi.org/10.1023/A:1010933404324).
 - **[R13]** Chen, T., & Guestrin, C. (2016). *XGBoost: A Scalable Tree Boosting System*. **Proceedings of the 22nd ACM SIGKDD International Conference on Knowledge Discovery and Data Mining (KDD '16)**, pp. 785–794. DOI: [`10.1145/2939672.2939785`](https://doi.org/10.1145/2939672.2939785).
 - **[R14]** Chawla, N. V., Bowyer, K. W., Hall, L. O., & Kegelmeyer, W. P. (2002). *SMOTE: Synthetic Minority Over-sampling Technique*. **Journal of Artificial Intelligence Research (JAIR)**, 16, 321–357. DOI: [`10.1613/jair.953`](https://doi.org/10.1613/jair.953).
@@ -935,7 +970,7 @@ All academic methods, benchmark datasets, and threat-intelligence protocols impl
 #### D. Malware Forensics, Static PE Headers & API Call Sequences
 
 - **[R18]** Carrier, T., Victor, P., Tekeoglu, A., & Habibi Lashkari, A. (2022). *Detecting Obfuscated Malware using Memory Feature Engineering*. **Proceedings of the 8th International Conference on Information Systems Security and Privacy (ICISSP 2022)**, pp. 177–188. DOI: [`10.5220/0010908200003120`](https://doi.org/10.5220/0010908200003120) · Dataset: [`CIC-MalMem-2022`](https://www.unb.ca/cic/datasets/malmem-2022.html).
-  - **Relevance to CyberXAI:** Defines the `VolMemLyzer` 55-feature memory-forensic representation (`pslist`, `dlllist`, `handles`, `ldrmodules`, `malfind`, `svcscan`, `callbacks`) powering CyberXAI **Module A** (`100.00%` binary accuracy / `87.81%` 4-family accuracy across `58,058` samples).
+  - **Relevance to CyberXAI:** Defines the `VolMemLyzer` 55-feature memory-forensic representation (`pslist`, `dlllist`, `handles`, `ldrmodules`, `malfind`, `svcscan`, `callbacks`) powering CyberXAI **Module A** (`99.97%` binary accuracy on the sample-grouped holdout and `87.81%` four-class accuracy on the historical row split).
 - **[R19]** Yang, L., Ciptadi, A., Laziuk, I., Ahmadzadeh, A., & Wang, G. (2021). *BODMAS: An Open Dataset for Learning based Temporal Analysis of PE Malware*. **2021 IEEE Security and Privacy Workshops (SPW / DLS)**, pp. 78–84. DOI: [`10.1109/SPW53761.2021.00020`](https://doi.org/10.1109/SPW53761.2021.00020) · Repo: [`whyisyoung/BODMAS`](https://github.com/whyisyoung/BODMAS).
 - **[R20]** Anderson, H. S., & Roth, P. (2018). *EMBER: An Open Dataset for Training Static PE Malware Machine Learning Models*. [`arXiv:1804.04637`](https://arxiv.org/abs/1804.04637) · Repo: [`elastic/ember`](https://github.com/elastic/ember).
   - **Relevance to CyberXAI ([R19] + [R20]):** Share an identical `2,381`-dimensional LIEF static PE schema (byte histograms, byte entropy, headers, sections, imports/exports, strings), allowing **Module A'** to train seamlessly on `BODMAS + EMBER-2018 Train` (`734,348` labeled samples) while preserving `EMBER-2018 Test` (`199,956` samples) as a strict unseen temporal benchmark (`96.64%` external accuracy, `0.9942` ROC-AUC).

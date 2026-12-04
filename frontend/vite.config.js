@@ -4,7 +4,7 @@ import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 
 const target = process.env.CYBERXAI_DEV_API || 'http://127.0.0.1:8000';
-const proxy = { '/api': target, '/health': target };
+const proxy = { '/api/dynamic-analysis/preview': { target, ws: true }, '/api': target, '/health': target };
 const readme = fileURLToPath(new URL('../README.md', import.meta.url));
 const catalogId = 'virtual:cyberxai-dataset-catalog';
 

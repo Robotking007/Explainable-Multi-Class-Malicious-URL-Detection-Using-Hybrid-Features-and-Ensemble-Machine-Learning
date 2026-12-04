@@ -2,13 +2,13 @@ import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   Activity, ArrowRight, Bell, Binary, BrainCircuit, Bug, ChartNoAxesCombined, ChevronRight, ChevronsLeft, Cpu, Database,
   FileWarning, Fish, Layers3,
-  FileChartColumn, FileScan, Fingerprint, GitFork, Globe2, History, LayoutDashboard, LogOut, Menu,
+  FileChartColumn, FileScan, Fingerprint, GitFork, Globe2, History, LayoutDashboard, Menu,
   Network, ScanLine, Search, Settings, ShieldCheck, Sparkles, UserRound, X,
 } from 'lucide-react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useBackend } from '../../context/BackendContext';
-import { Brand, Busy, Dialog, ErrorNotice } from './WorkspaceUI';
+import { Brand, Busy, Dialog } from './WorkspaceUI';
 
 const NotificationsDrawer = lazy(() => import('../layout/NotificationsDrawer'));
 const FloatingChatWidget = lazy(() => import('../chatbot/FloatingChatWidget'));
@@ -52,8 +52,8 @@ const groups = [
   ['Activity & reports', [
     ['/scan-history', 'Scan History', History], ['/activity', 'Activity Timeline', Activity], ['/reports', 'Reports Center', FileChartColumn],
   ]],
-  ['Account', [
-    ['/profile', 'My Profile', UserRound], ['/profile/security', 'Security', ShieldCheck], ['/profile/preferences', 'Preferences', Settings],
+  ['Settings', [
+    ['/profile', 'Workspace Profile', UserRound], ['/profile/preferences', 'Preferences', Settings],
   ]],
 ];
 
@@ -66,8 +66,7 @@ export default function WorkspaceShell() {
   const [palette, setPalette] = useState(false);
   const [notifications, setNotifications] = useState(false);
   const [query, setQuery] = useState('');
-  const [error, setError] = useState(null);
-  const { user, signOut } = useAuth();
+  const { user } = useAuth();
   const { status, latency, backendMeta } = useBackend();
   const location = useLocation();
   const navigate = useNavigate();
@@ -123,11 +122,6 @@ export default function WorkspaceShell() {
     };
   }, [mobile]);
 
-  async function logout() {
-    try { await signOut(); navigate('/sign-in', { replace: true }); }
-    catch (failure) { setError(failure); }
-  }
-
   function jump(path) {
     setPalette(false);
     setMobile(false);
@@ -168,7 +162,6 @@ export default function WorkspaceShell() {
       <div className="workspace-account">
         <Link to="/profile" title={user.name}><span className="workspace-avatar">{initials}</span>
           <span className="workspace-account-copy"><strong>{user.name}</strong><small>{user.role === 'admin' ? 'Administrator' : 'Analyst'}</small></span></Link>
-        <button className="workspace-icon-button" onClick={logout} aria-label="Sign out"><LogOut size={17} /></button>
       </div>
     </aside>
     <div className="workspace-body" inert={mobile || undefined}>
@@ -186,7 +179,6 @@ export default function WorkspaceShell() {
         </div>
       </header>
       <main tabIndex={-1} id="workspace-main" className="workspace-content">
-        <ErrorNotice error={error} />
         <div key={routeKey} className="workspace-route">
           <Suspense fallback={<Busy />}><Outlet /></Suspense>
         </div>

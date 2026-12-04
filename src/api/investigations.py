@@ -28,6 +28,7 @@ ANALYSIS_ACTIONS = {
     "url_predict": "url", "url_predict_dl_endpoint": "url", "url_predict_gnn_endpoint": "url",
     "explain_url_endpoint": "explainability", "url_intelligence_endpoint": "intelligence",
     "graph_infrastructure_endpoint": "graph", "dynamic_analysis_start": "dynamic",
+    "dynamic_analysis_reports": "dynamic",
     "analyze_malware_file": "file", "malware_sample": "memory_sample", "malware_static_sample": "static_sample",
     "lookup_hybrid_analysis_hash": "sandbox_lookup", "malware_api_sequence": "api_sequence",
 }
@@ -52,7 +53,8 @@ DEFENSIVE_ACTIONS = {
     "defacement": "Confirm website integrity with its operator before relying on the site.",
 }
 IGNORED_FIELDS = {"safe_html", "html", "raw_html", "html_content", "headers", "request_headers", "response_headers",
-                  "source_html", "raw_response", "cookie", "cookies", "authorization", "snippet", "code_preview"}
+                  "source_html", "raw_response", "cookie", "cookies", "authorization", "snippet", "code_preview",
+                  "viewport_preview_jpeg"}
 WEB_LINK = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
 
@@ -189,6 +191,8 @@ class InvestigationRoute(APIRoute):
             try:
                 result = await original(request)
                 payload = json.loads(result.body) if result.status_code < 300 else {}
+                if result.status_code < 300 and payload.get("status") == "no_matches":
+                    return result
                 if result.status_code < 300 and payload.get("status") != "error":
                     scan_id = await run_in_threadpool(
                         save_analysis, actor.id, kind, payload, params, perf_counter() - started, parent_id,

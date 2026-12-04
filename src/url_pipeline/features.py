@@ -13,8 +13,8 @@ described in the project synopsis (Section 5.2 / [P1],[P2],[P3]):
                 per-URL WHOIS query is infeasible at 650k-row scale and
                 requires live network access.)
   - Content:    phishing/brand/action/sensitive keyword counts computed
-                directly on the URL string (no live page fetch, since
-                this dataset only supplies the URL).
+                from URL paths, queries, and fragments (no live page fetch,
+                since this dataset only supplies the URL).
   - Structural: path depth, parameter count, fragment/double-slash flags,
                 path/query entropy and length.
   - Statistical: overall URL entropy, compression ratio, character
@@ -176,9 +176,10 @@ def extract_features_row(raw_url: str) -> dict:
         any(b in domain.lower() and domain.lower() != b for b in BRAND_KEYWORDS)
     )
 
-    # ---- Content keyword counts (computed on URL string; no page fetch) ----
+    # ---- URL keyword counts ----
     feats["phish_keyword_count"] = sum(k in lower_url for k in PHISH_KEYWORDS)
-    feats["brand_keyword_count"] = sum(k in lower_url for k in BRAND_KEYWORDS)
+    content = f"{path} {query} {fragment}".lower()
+    feats["brand_keyword_count"] = sum(k in content for k in BRAND_KEYWORDS)
     feats["action_keyword_count"] = sum(k in lower_url for k in ACTION_KEYWORDS)
     feats["sensitive_keyword_count"] = sum(k in lower_url for k in SENSITIVE_KEYWORDS)
 

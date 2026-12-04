@@ -22,33 +22,28 @@ const SecurityAssistant = lazy(() => import('./pages/SecurityAssistant'));
 const Settings = lazy(() => import('./pages/Settings'));
 const NotFound = lazy(() => import('./pages/NotFound'));
 
-const Landing = lazy(() => import('./pages/PublicWorkspace').then(module => ({ default: module.Landing })));
-const AuthPage = lazy(() => import('./pages/PublicWorkspace').then(module => ({ default: module.AuthPage })));
-const AccessPage = lazy(() => import('./pages/PublicWorkspace').then(module => ({ default: module.AccessPage })));
 const Policy = lazy(() => import('./pages/PublicWorkspace').then(module => ({ default: module.Policy })));
 const History = lazy(() => import('./pages/InvestigationRecords').then(module => ({ default: module.HistoryPage })));
 const Reports = lazy(() => import('./pages/InvestigationRecords').then(module => ({ default: module.ReportsPage })));
 const Activity = lazy(() => import('./pages/InvestigationRecords').then(module => ({ default: module.ActivityPage })));
 const Profile = lazy(() => import('./pages/WorkspaceAccount').then(module => ({ default: module.ProfilePage })));
-const Security = lazy(() => import('./pages/WorkspaceAccount').then(module => ({ default: module.SecurityPage })));
 const Preferences = lazy(() => import('./pages/WorkspaceAccount').then(module => ({ default: module.PreferencesPage })));
 const Models = lazy(() => import('./pages/ResearchWorkspace').then(module => ({ default: module.ModelResearch })));
 const Datasets = lazy(() => import('./pages/ResearchWorkspace').then(module => ({ default: module.DatasetResearch })));
 const Architecture = lazy(() => import('./pages/ResearchWorkspace').then(module => ({ default: module.ArchitectureResearch })));
 
-const authRoutes = [
-  ['/sign-in', 'login'], ['/sign-up', 'register'], ['/forgot-password', 'forgot'], ['/reset-password', 'reset'],
-  ['/verify-email', 'verify'], ['/resend-verification', 'resend'],
+const formerAccountRoutes = [
+  '/sign-in', '/sign-up', '/forgot-password', '/reset-password', '/verify-email', '/resend-verification', '/session-expired',
 ];
 
-function ProtectedWorkspace() {
-  const { status } = useAuth();
-  const location = useLocation();
-  const state = { from: location.pathname + location.search };
-  if (status === 'checking') return <main className="workspace-loading"><Busy text="Checking your session" /></main>;
-  if (status === 'offline') return <AccessPage kind="offline" />;
-  if (status === 'expired') return <Navigate to="/session-expired" replace state={state} />;
-  if (status !== 'authenticated') return <Navigate to="/sign-in" replace state={state} />;
+function Workspace() {
+  const { status, load } = useAuth();
+  if (status === 'checking') return <main className="workspace-loading"><Busy text="Opening workspace" /></main>;
+  if (status !== 'ready') return <main className="public-message"><div className="soc-card">
+    <h1>Workspace unavailable</h1>
+    <p>{status === 'restricted' ? 'This instance requires API access. Open the local workspace from a loopback address.' : 'Check that the CyberXAI API is running.'}</p>
+    <button className="soc-btn-primary" onClick={load}>Retry connection</button>
+  </div></main>;
   return <BackendProvider><ScanProvider><Outlet /></ScanProvider></BackendProvider>;
 }
 
@@ -57,22 +52,14 @@ function LegacyMalwareRoute() {
   return <Navigate to={'/malware/memory' + search} replace />;
 }
 
-function UnavailableRoute() {
-  const { status } = useAuth();
-  return status === 'authenticated' ? <Navigate to="/workspace" replace /> : <AccessPage kind="offline" />;
-}
-
 export default function App() {
   return <BrowserRouter><AuthProvider><Suspense fallback={<main className="workspace-loading"><Busy /></main>}>
     <Routes>
-      <Route path="/" element={<Landing />} />
-      {authRoutes.map(([url, mode]) => <Route path={url} key={url} element={<AuthPage key={mode} mode={mode} />} />)}
-      <Route path="/session-expired" element={<AccessPage kind="expired" />} />
-      <Route path="/unauthorized" element={<AccessPage kind="unauthorized" />} />
-      <Route path="/service-unavailable" element={<UnavailableRoute />} />
+      <Route path="/" element={<Navigate to="/workspace" replace />} />
+      {formerAccountRoutes.map(url => <Route path={url} key={url} element={<Navigate to="/workspace" replace />} />)}
       <Route path="/terms" element={<Policy type="terms" />} />
       <Route path="/privacy" element={<Policy type="privacy" />} />
-      <Route element={<ProtectedWorkspace />}>
+      <Route element={<Workspace />}>
         <Route element={<WorkspaceShell />}>
           <Route path="/workspace" element={<CommandCenter />} />
           <Route path="/threat-analyzer" element={<ThreatAnalyzer />} />
@@ -91,7 +78,7 @@ export default function App() {
           <Route path="/reports" element={<Reports />} />
           <Route path="/reports/:id" element={<ReportDocument />} />
           <Route path="/profile" element={<Profile />} />
-          <Route path="/profile/security" element={<Security />} />
+          <Route path="/profile/security" element={<Navigate to="/profile/preferences" replace />} />
           <Route path="/profile/preferences" element={<Preferences />} />
           <Route path="/research/models" element={<Models />} />
           <Route path="/research/datasets" element={<Datasets />} />

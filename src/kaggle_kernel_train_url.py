@@ -170,7 +170,8 @@ def extract_features_row(raw_url: str) -> dict:
     feats["brand_in_domain_flag"] = int(any(b in domain.lower() and domain.lower() != b for b in BRAND_KEYWORDS))
 
     feats["phish_keyword_count"] = sum(k in lower_url for k in PHISH_KEYWORDS)
-    feats["brand_keyword_count"] = sum(k in lower_url for k in BRAND_KEYWORDS)
+    content = f"{path} {query} {fragment}".lower()
+    feats["brand_keyword_count"] = sum(k in content for k in BRAND_KEYWORDS)
     feats["action_keyword_count"] = sum(k in lower_url for k in ACTION_KEYWORDS)
     feats["sensitive_keyword_count"] = sum(k in lower_url for k in SENSITIVE_KEYWORDS)
 

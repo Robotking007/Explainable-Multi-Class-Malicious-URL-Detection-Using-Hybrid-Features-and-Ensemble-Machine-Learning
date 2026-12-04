@@ -40,10 +40,13 @@ Features returned (matching [P1] Table 2's WHOIS block):
 """
 from __future__ import annotations
 
+import os
 import sys
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
+
+import requests
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -58,6 +61,7 @@ WHOIS_DEFAULTS = {
 }
 
 PRIVACY_MARKERS = ["redacted", "privacy", "withheld", "protect", "whoisguard", "private"]
+WHOISXML_ENDPOINT = "https://www.whoisxmlapi.com/whoisserver/WhoisService"
 
 
 def _first_date(value):
@@ -67,7 +71,7 @@ def _first_date(value):
         return None
     if isinstance(value, (list, tuple)):
         dates = [v for v in value if isinstance(v, datetime)]
-        return min(dates) if dates else None
+        return min(dates, key=_ensure_aware) if dates else None
     if isinstance(value, datetime):
         return value
     return None
@@ -77,60 +81,107 @@ def _ensure_aware(dt: datetime) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
-@lru_cache(maxsize=4096)
-def get_whois_features(registered_domain: str, timeout: int = 4) -> dict:
-    """Live WHOIS lookup for one registered domain (e.g. 'paypal.com', not a
-    full URL or subdomain). Cached per-process by domain, since many URLs
-    share a domain. Returns WHOIS_DEFAULTS on any failure/timeout -- a
-    missing WHOIS record is itself a signal (matches [P1]'s
-    whois_available=0 case), not an error to propagate.
+def _provider_date(records, field):
+    for record in records:
+        for key in (field + "Normalized", field):
+            value = record.get(key)
+            if isinstance(value, str):
+                try:
+                    return datetime.fromisoformat(value.strip().removesuffix(" UTC").replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+    return None
 
-    NOTE: the `timeout` kwarg was previously accepted but never actually
-    passed to the underlying whois.whois() call, which defaults to a 10s
-    socket timeout and can chain through multiple referral WHOIS servers per
-    lookup -- observed directly to make a 5,000-URL ablation run project at
-    ~2.6 hours for the training split alone. Now forwarded, and lowered to a
-    4s default, so a genuinely unresponsive server fails fast instead of
-    eating 10+ seconds per (of thousands of) failed lookups."""
+
+def _whoisxml_lookup(domain, api_key, timeout):
+    try:
+        with requests.post(
+            WHOISXML_ENDPOINT,
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={"domainName": domain, "outputFormat": "JSON", "ignoreRawTexts": 1},
+            timeout=timeout,
+            allow_redirects=False,
+        ) as response:
+            if response.status_code != 200:
+                return None
+            payload = response.json()
+    except (requests.RequestException, ValueError):
+        return None
+
+    record = payload.get("WhoisRecord") if isinstance(payload, dict) else None
+    if not isinstance(record, dict):
+        return None
+    registry = record.get("registryData")
+    records = (record, registry) if isinstance(registry, dict) else (record,)
+    creation = _provider_date(records, "createdDate")
+    if creation is None:
+        return None
+    expiration = _provider_date(records, "expiresDate")
+    registrar = next((entry["registrarName"] for entry in records
+                      if isinstance(entry.get("registrarName"), str) and entry["registrarName"]), None)
+    is_private = any(entry.get("privateWhoisProxy") or any(
+        marker in str(entry.get("registrant", "")).lower() for marker in PRIVACY_MARKERS
+    ) for entry in records)
+    return creation, expiration, registrar, is_private
+
+
+@lru_cache(maxsize=4096)
+def _lookup_record(registered_domain: str, timeout: int, use_provider: bool) -> dict:
     if not registered_domain or "." not in registered_domain:
         return dict(WHOIS_DEFAULTS)
-    try:
-        import whois as whois_lib
-        w = whois_lib.whois(registered_domain, timeout=timeout)
-    except Exception:
-        return dict(WHOIS_DEFAULTS)
 
-    creation = _first_date(getattr(w, "creation_date", None))
-    expiration = _first_date(getattr(w, "expiration_date", None))
+    api_key = os.getenv("WHOISXML_API_KEY", "").strip() if use_provider else ""
+    registration = _whoisxml_lookup(registered_domain, api_key, timeout) if api_key else None
+    if registration is None:
+        try:
+            import whois as whois_lib
+            record = whois_lib.whois(registered_domain, timeout=timeout)
+            creation = _first_date(getattr(record, "creation_date", None))
+            expiration = _first_date(getattr(record, "expiration_date", None))
+            registrar = getattr(record, "registrar", None)
+            is_private = any(marker in str(dict(record)).lower() for marker in PRIVACY_MARKERS)
+        except Exception:
+            return dict(WHOIS_DEFAULTS)
+        source = "WHOIS"
+    else:
+        creation, expiration, registrar, is_private = registration
+        source = "WhoisXML API"
+
     if creation is None:
         return dict(WHOIS_DEFAULTS)
-
-    now = datetime.now(timezone.utc)
-    creation_aware = _ensure_aware(creation)
-    age_days = max((now - creation_aware).days, 0)
-
-    reg_length_days = 0
-    if expiration is not None:
-        expiration_aware = _ensure_aware(expiration)
-        reg_length_days = max((expiration_aware - creation_aware).days, 0)
-
-    raw_text = str(dict(w)).lower()
-    is_private = int(any(marker in raw_text for marker in PRIVACY_MARKERS))
-
+    creation = _ensure_aware(creation)
+    expiration = _ensure_aware(expiration) if expiration else None
+    age_days = max((datetime.now(timezone.utc) - creation).days, 0)
     return {
         "whois_available": 1,
         "domain_age_days": age_days,
-        "registration_length_days": reg_length_days,
+        "registration_length_days": max((expiration - creation).days, 0) if expiration else 0,
         "recent_domain_flag": int(age_days < 90),
-        "whois_private_flag": is_private,
+        "whois_private_flag": int(is_private),
+        "registrar": registrar,
+        "created_at": creation.date().isoformat(),
+        "expires_at": expiration.date().isoformat() if expiration else None,
+        "source": source,
     }
 
 
-def get_whois_features_for_url(url: str, timeout: int = 5) -> dict:
-    """Convenience wrapper: extract the registered domain from a raw URL and
-    look up its WHOIS features."""
+def get_whois_features(registered_domain: str, timeout: int = 4, *, use_provider: bool = False) -> dict:
+    """Return the five WHOIS model features for a registered domain."""
+    record = _lookup_record(registered_domain, timeout, use_provider)
+    return {key: record[key] for key in WHOIS_DEFAULTS}
+
+
+def _registered_domain(url):
     import tldextract
-    norm = normalize_url(url)
-    ext = tldextract.extract(norm)
-    registered_domain = ext.registered_domain or (ext.domain + "." + ext.suffix if ext.suffix else "")
-    return get_whois_features(registered_domain, timeout=timeout)
+
+    ext = tldextract.extract(normalize_url(url))
+    return f"{ext.domain}.{ext.suffix}".lower() if ext.domain and ext.suffix else ""
+
+
+def get_whois_features_for_url(url: str, timeout: int = 5, *, use_provider: bool = False) -> dict:
+    return get_whois_features(_registered_domain(url), timeout, use_provider=use_provider)
+
+
+def get_whois_details_for_url(url: str, timeout: int = 5) -> dict:
+    """Return registration metadata and model features for an interactive lookup."""
+    return _lookup_record(_registered_domain(url), timeout, True).copy()

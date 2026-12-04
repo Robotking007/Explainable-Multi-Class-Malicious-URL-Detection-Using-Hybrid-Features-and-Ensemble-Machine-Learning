@@ -6,7 +6,7 @@ const BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 export const apiClient = axios.create({
   baseURL: BASE_URL,
   withCredentials: true,
-  timeout: 25000, // 25s timeout for AI inference & graph analysis
+  timeout: 25000,
   headers: {
     'Content-Type': 'application/json',
     'Accept': 'application/json',
@@ -37,8 +37,8 @@ apiClient.interceptors.response.use(
     let errorMessage = 'An unexpected network error occurred.';
     let isOffline = false;
 
-    if (error.code === 'ECONNABORTED') {
-      errorMessage = 'Request timed out. The backend model analysis took too long to respond.';
+    if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT') {
+      errorMessage = error.config?.timeoutErrorMessage || 'The request timed out while waiting for CyberXAI.';
     } else if (!error.response) {
       errorMessage = 'Cannot connect to the CyberXAI API. Check the workspace backend and try again.';
       isOffline = true;

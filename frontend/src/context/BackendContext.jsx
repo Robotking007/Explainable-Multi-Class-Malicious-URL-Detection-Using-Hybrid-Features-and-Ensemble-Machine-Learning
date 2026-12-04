@@ -2,6 +2,8 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import { checkBackendHealth, getApiBaseUrl } from '../services/api';
 
 const BackendContext = createContext(null);
+const HEALTHY_POLL_MS = 30000;
+const RECOVERY_POLL_MS = 5000;
 
 export function BackendProvider({ children }) {
   const [connection, setConnection] = useState({ status: 'checking', latency: null, lastChecked: null, backendMeta: null });
@@ -18,12 +20,24 @@ export function BackendProvider({ children }) {
       lastChecked: new Date(),
       backendMeta: result.data || null,
     });
+    return result.online;
   }, []);
 
   useEffect(() => {
-    checkConnection();
-    const timer = window.setInterval(checkConnection, 30000);
-    return () => { window.clearInterval(timer); request.current?.abort(); };
+    let timer;
+    let disposed = false;
+    async function poll() {
+      const online = await checkConnection();
+      if (!disposed) timer = window.setTimeout(poll, online ? HEALTHY_POLL_MS : RECOVERY_POLL_MS);
+    }
+    poll();
+    window.addEventListener('online', checkConnection);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      window.removeEventListener('online', checkConnection);
+      request.current?.abort();
+    };
   }, [checkConnection]);
 
   return <BackendContext.Provider value={{

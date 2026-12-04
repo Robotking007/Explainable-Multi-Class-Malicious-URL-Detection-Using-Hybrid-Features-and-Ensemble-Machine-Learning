@@ -10,13 +10,21 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE_URL = "https://www.hybrid-analysis.com/api/v2"
+SEARCH_URL = "https://hybrid-analysis.com/api/v2/search/terms"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def _read_credentials() -> tuple[Optional[str], Optional[str]]:
@@ -122,6 +130,34 @@ class HybridAnalysisClient:
             "last_multi_scan": data.get("last_multi_scan"),
             "report_url": f"https://www.hybrid-analysis.com/sample/{clean_hash}",
         }
+
+    def search_url_reports(self, url: str) -> List[Dict[str, Any]]:
+        """Query existing Falcon reports for a URL indicator."""
+        request = urllib.request.Request(
+            SEARCH_URL, data=urllib.parse.urlencode({"url": url}).encode(), headers=self._headers()
+        )
+        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=15) as response:
+            body = json.load(response)
+        rows = body.get("result") if isinstance(body, dict) else body
+        if not isinstance(rows, list):
+            raise ValueError("Unexpected Falcon URL search response")
+        reports = []
+        for row in rows[:20]:
+            if not isinstance(row, dict):
+                continue
+            sha256 = row.get("sha256")
+            if not isinstance(sha256, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", sha256):
+                continue
+            fields = ("job_id", "verdict", "environment_description", "analysis_start_time")
+            report = {name: row[name][:200] for name in fields if isinstance(row.get(name), str) and row[name]}
+            score = row.get("threat_score")
+            report.update(
+                sha256=sha256.lower(),
+                threat_score=score if type(score) in (int, float) and 0 <= score <= 100 else None,
+                report_url=f"https://www.hybrid-analysis.com/sample/{sha256.lower()}",
+            )
+            reports.append(report)
+        return reports
 
     def get_report_summary(self, job_id: str) -> Dict[str, Any]:
         """Fetch summary report by sandbox job ID."""

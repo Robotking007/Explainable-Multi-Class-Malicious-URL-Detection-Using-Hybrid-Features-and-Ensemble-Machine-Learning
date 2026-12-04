@@ -138,7 +138,7 @@ def predict_url_dl(
     # 5. Live WHOIS + ASN lookups (supplementary context)
     if include_network_intel:
         try:
-            result["whois_info"] = get_whois_features_for_url(url)
+            result["whois_info"] = get_whois_features_for_url(url, use_provider=True)
         except Exception as e:
             result["whois_info"] = {"whois_available": False, "error": str(e)}
 

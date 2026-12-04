@@ -129,7 +129,7 @@ def predict_url(url: str, top_n: int = 8) -> dict:
     # Best-effort: a network hiccup here must never fail the prediction
     # itself, which is why both are wrapped and default to "unavailable".
     try:
-        whois_info = get_whois_features_for_url(url)
+        whois_info = get_whois_features_for_url(url, use_provider=True)
     except Exception:
         whois_info = None
     try:

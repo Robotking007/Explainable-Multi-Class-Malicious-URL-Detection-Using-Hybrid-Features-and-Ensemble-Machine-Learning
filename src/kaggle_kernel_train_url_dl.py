@@ -4,7 +4,8 @@ Deep Learning model (HybridURLNet) on GPU.
 
 - Mini-batch streaming via PyTorch DataLoader
 - Balanced Class-Weighted Cross-Entropy
-- 45 hybrid features (lexical, host, keywords, structural, statistical)
+- Engineered URL features (lexical, host, keywords, structural, statistical)
+  plus Abuse.ch threat-intelligence features
 - Stratified sampling across all 27M rows: preserves 100% minority classes (malware, defacement) + representative benign & phishing
 - In-memory ThreadPoolExecutor for fast feature extraction without IPC overhead
 - Trains with CUDA acceleration on Kaggle GPU
@@ -173,7 +174,9 @@ def extract_features_row(url: str) -> dict:
             "brand_in_domain_flag": float(any(b in domain and domain != b for b in BRAND_KEYWORDS)),
             "brand_in_subdomain_flag": float(any(b in ".".join(parts[:-2]) for b in BRAND_KEYWORDS) if subdomain_count else 0),
             "phish_keyword_count": float(sum(k in url_lower for k in PHISH_KEYWORDS)),
-            "brand_keyword_count": float(sum(b in url_lower for b in BRAND_KEYWORDS)),
+            "brand_keyword_count": float(
+                sum(b in f"{path} {query} {parsed.fragment}".lower() for b in BRAND_KEYWORDS)
+            ),
             "action_keyword_count": float(sum(a in url_lower for a in ACTION_KEYWORDS)),
             "sensitive_keyword_count": float(sum(s in url_lower for s in SENSITIVE_KEYWORDS)),
             "path_depth": float(path.count("/")),
@@ -310,7 +313,7 @@ def main():
     log(f"Total full dataset rows: {len(df):,}")
     log(f"Class distribution:\n{df[label_col].value_counts()}")
 
-    log("Extracting 45 hybrid features using parallel ProcessPoolExecutor across full dataset...")
+    log("Extracting engineered URL and Abuse.ch features using parallel ProcessPoolExecutor...")
     urls = df[url_col].tolist()
     labels = df[label_col].tolist()
     del df

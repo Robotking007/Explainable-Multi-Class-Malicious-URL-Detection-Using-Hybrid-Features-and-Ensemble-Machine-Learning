@@ -189,7 +189,7 @@ function ChatWidget({ scanId }) {
                       m.role === 'user' ? 'text-cyan-950/70' : 'text-slate-400'
                     }`}
                   >
-                    {m.timestamp}
+                    {[m.timestamp, m.model].filter(Boolean).join(' · ')}
                   </span>
                 </div>
 
@@ -212,7 +212,7 @@ function ChatWidget({ scanId }) {
               <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-2">
                 <AlertCircle className="w-4 h-4 text-rose-400 flex-shrink-0 mt-0.5" />
                 <div>
-                  <span className="font-semibold block font-mono text-[11px]">Backend Endpoint Notice</span>
+                  <span className="font-semibold block font-mono text-[11px]">Copilot could not reply</span>
                   <span className="text-[11px] leading-tight">{error}</span>
                 </div>
               </div>

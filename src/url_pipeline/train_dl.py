@@ -2,7 +2,7 @@
 Training pipeline for the Lightweight Tabular Deep Learning model (HybridURLNet).
 
 Features:
-  - Uses the 45 engineered hybrid features (lexical, host, content, structural, statistical)
+  - Uses 45 engineered URL features plus 8 Abuse.ch threat-intelligence features
   - PyTorch mini-batch training (OOM-safe, streaming via DataLoader)
   - Balanced Class-Weighted Cross-Entropy (eliminates need for 40M-row SMOTE explosion)
   - Cosine Annealing learning rate schedule + AdamW
@@ -52,7 +52,7 @@ def _extract_chunk(urls: list[str]) -> list[dict]:
 
 
 def extract_features_df(df: pd.DataFrame, url_col: str = "url", max_workers: Optional[int] = None) -> pd.DataFrame:
-    """Extracts all 53 hybrid features (lexical, host, structural, keyword, statistical, and Abuse.ch) in parallel."""
+    """Extracts engineered URL and Abuse.ch features in parallel."""
     # Pre-warm singleton threat index on main thread to avoid thread contention on first miss
     try:
         try:
@@ -131,6 +131,7 @@ def load_stratified_dataset(data_path: Path, target_total: int = 100000) -> pd.D
     for d in top_benign:
         benign_expanded.append(d)
         benign_expanded.append(f"https://{d}")
+        benign_expanded.append(f"https://{d}/")
         benign_expanded.append(f"http://{d}/")
         if not d.startswith("www.") and "." in d and not d.startswith("en."):
             benign_expanded.append(f"www.{d}")
@@ -218,7 +219,7 @@ def train_dl_pipeline(
     log(f"Class distribution:\n{df[label_col].value_counts()}")
 
     # 2. Extract features
-    log("Extracting hybrid features (45 lexical, host, keyword, structural, statistical)...")
+    log("Extracting engineered URL and Abuse.ch hybrid features...")
     t0 = time.time()
     X_raw = extract_features_df(df, url_col=url_col)
     feature_names = list(X_raw.columns)

@@ -25,12 +25,13 @@ import torch.nn.functional as F
 
 from src.url_pipeline.gnn_model import URLInfraGNN
 from src.url_pipeline.gnn_graph_builder import build_url_star_graph
-from src.url_pipeline.whois_features import get_whois_features_for_url
 from src.url_pipeline.asn_features import get_asn_features_for_url
 try:
     from model_registry import ensure_model
+    from url_pipeline.whois_features import get_whois_features_for_url
 except ImportError:
     from src.model_registry import ensure_model
+    from src.url_pipeline.whois_features import get_whois_features_for_url
 
 MODELS_DIR = ROOT / "models"
 
@@ -96,7 +97,7 @@ def predict_url_gnn(
     asn_info = None
     if include_network_intel:
         try:
-            whois_info = get_whois_features_for_url(url)
+            whois_info = get_whois_features_for_url(url, use_provider=True)
         except Exception:
             whois_info = {"whois_available": False}
         try:

@@ -57,7 +57,9 @@ export default function URLIntelligence() {
       <div className="workspace-overview-grid flagship-result">
         <section className="soc-card workspace-panel"><div className="workspace-panel-heading"><div><h2>{result.domain}</h2><p>{result.notes}</p></div><Globe2 size={18} /></div>
           <Facts entries={[['IPv4 address', result.network?.ip], ['ASN', result.network?.asn], ['BGP prefix', result.network?.prefix],
-            ['ASN country', result.network?.geo?.country], ['WHOIS domain age (days)', result.domain_age_days]]} />
+            ['ASN country', result.network?.geo?.country], ['WHOIS domain age (days)', result.domain_age_days],
+            ['WHOIS provider', result.whois?.source], ['Registrar', result.whois?.registrar],
+            ['Registered on', result.whois?.created_at], ['Expires on', result.whois?.expires_at]]} />
           <div className="workspace-actions">{id && <Link className="soc-btn-secondary" to={'/scan-history?scan=' + id}>Open saved record <ArrowUpRight size={14} /></Link>}
             {result.network?.ip && <button className="soc-btn-secondary" onClick={async () => {
               try { await navigator.clipboard.writeText(result.network.ip); setMessage('IP address copied.'); }

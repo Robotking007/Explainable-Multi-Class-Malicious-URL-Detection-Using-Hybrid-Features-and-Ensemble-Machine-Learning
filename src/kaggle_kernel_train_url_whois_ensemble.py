@@ -190,7 +190,9 @@ def extract_features_row_with_whois(url: str) -> dict:
             "brand_in_domain_flag": float(any(b in domain for b in BRAND_KEYWORDS)),
             "brand_in_subdomain_flag": float(any(b in ".".join(parts[:-2]) for b in BRAND_KEYWORDS) if subdomain_count else 0),
             "phish_keyword_count": float(sum(k in url_lower for k in PHISH_KEYWORDS)),
-            "brand_keyword_count": float(sum(b in url_lower for b in BRAND_KEYWORDS)),
+            "brand_keyword_count": float(
+                sum(b in f"{path} {query} {parsed.fragment}".lower() for b in BRAND_KEYWORDS)
+            ),
             "action_keyword_count": float(sum(a in url_lower for a in ACTION_KEYWORDS)),
             "sensitive_keyword_count": float(sum(s in url_lower for s in SENSITIVE_KEYWORDS)),
             "path_depth": float(path.count("/")),

@@ -9,6 +9,7 @@ import { webUrl } from '../utils/webUrl';
 
 const MODELS = [['auto', 'Automatic'], ['dl', 'HybridURLNet'], ['gnn', 'URLInfraGNN'], ['ensemble', 'Soft-voting ensemble']];
 const MODEL_NAMES = { deep_learning: 'HybridURLNet', gnn: 'URLInfraGNN', ensemble: 'Soft-voting ensemble' };
+const CLOSE_SCORE_MARGIN = 5;
 const ACTIONS = {
   benign: 'Verify the destination independently before entering credentials or downloading a file.',
   phishing: 'Avoid submitting credentials. Confirm the destination through a trusted channel and share the evidence with your security team.',
@@ -69,7 +70,12 @@ export default function ThreatAnalyzer({ fixedModel, embedded = false, onResult 
   const score = result?.confidence;
   const risk = result?.risk_level;
   const actionsParam = result ? '?url=' + encodeURIComponent(target) + '&scan=' + encodeURIComponent(result.scan_id) : '';
-  const probabilities = Object.entries(result?.probabilities || {}).sort(([, a], [, b]) => b - a);
+  const probabilities = Object.entries(result?.probabilities || {})
+    .filter(([, probability]) => Number.isFinite(probability) && probability >= 0 && probability <= 1)
+    .sort(([, a], [, b]) => b - a);
+  const [first, second] = probabilities;
+  const margin = second ? (first[1] - second[1]) * 100 : null;
+  const closePrediction = margin !== null && margin < CLOSE_SCORE_MARGIN;
   const modelName = result?.model_name || MODEL_NAMES[result?.model_type] || result?.model_type || 'Unavailable';
   const attention = result?.model_type === 'gnn';
   const features = (attention ? result?.graph_attributions : result?.top_features) || [];
@@ -81,6 +87,7 @@ export default function ThreatAnalyzer({ fixedModel, embedded = false, onResult 
       <h2>URL classification</h2>
       <form className="flagship-form" onSubmit={submit}>
         <label>Target URL<input className="soc-input technical" value={value} onChange={event => setValue(event.target.value)}
+          inputMode="url" spellCheck={false} onBlur={event => { event.currentTarget.scrollLeft = 0; }}
           placeholder="https://example.com" required maxLength={4096} disabled={loading} /></label>
         {!fixedModel && <label>Inference model<select className="soc-input" value={model} onChange={event => setModel(event.target.value)} disabled={loading}>
           {MODELS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label>}
@@ -93,12 +100,16 @@ export default function ThreatAnalyzer({ fixedModel, embedded = false, onResult 
       <p className="analyzer-feedback workspace-muted" role="status">{notice}</p>
     </section>
     <div className="analyzer-output" aria-busy={loading}>
-    <span className="sr-only" role="status">{result && `Classification: ${label || 'Unavailable'}${score == null ? '' : `, ${(score * 100).toFixed(1)}% model confidence`}.`}</span>
+    <span className="sr-only" role="status">{result && `Model prediction: ${label || 'Unavailable'}${score == null ? '' : `, ${(score * 100).toFixed(1)}% model score`}.${closePrediction ? ' Close scores. Review recommended.' : ''}`}</span>
     {loading ? <div className="investigation-stage"><Busy text="Waiting for the selected model" /></div> : result ? <>
       <div className="analyzer-verdict">
-        <section className="workspace-panel"><div className="workspace-panel-heading"><div><h2>Classification verdict</h2><p className="technical break-all">{target}</p></div><ShieldAlert size={20} /></div>
+        <section className="workspace-panel"><div className="workspace-panel-heading"><div><h2>Model prediction</h2><p className="technical break-all">{target}</p></div><ShieldAlert size={20} /></div>
           <div className="verdict-line"><span className={'classification-chip ' + String(label).toLowerCase()}>{label || 'Unavailable'}</span>
-            <strong>{score == null ? '—' : (score * 100).toFixed(1) + '%'}</strong><span className="confidence-label">model confidence</span></div>
+            <strong>{score == null ? '—' : (score * 100).toFixed(1) + '%'}</strong><span className="confidence-label">model score</span></div>
+          {closePrediction && <div className="verdict-uncertainty">
+            <strong>Close scores · review recommended</strong>
+            <p>{first[0]} ({(first[1] * 100).toFixed(1)}%) and {second[0]} ({(second[1] * 100).toFixed(1)}%) are {margin.toFixed(1)} percentage points apart.</p>
+          </div>}
           <dl className="workspace-detail-grid">
             <div><dt>Model served</dt><dd>{modelName}</dd></div>
             <div><dt>Recorded</dt><dd>{displayTime(result.timestamp)}</dd></div>
@@ -106,7 +117,7 @@ export default function ThreatAnalyzer({ fixedModel, embedded = false, onResult 
             {result.risk_score != null && <div><dt>Risk score</dt><dd>{result.risk_score}</dd></div>}
             <div className="verdict-id"><dt>Investigation ID</dt><dd className="technical">{result.scan_id}</dd></div>
           </dl>
-          <p className="workspace-muted">A benign prediction is a model estimate and cannot guarantee website safety.</p>
+          <p className="workspace-muted">Verify the destination independently before treating a model prediction as a security decision.</p>
           <div className="workspace-actions">
             <Link className="soc-btn-primary" to={'/scan-history?scan=' + encodeURIComponent(result.scan_id)}><FileChartColumn size={15} />Evidence and reports</Link>
             <button className="soc-btn-secondary" onClick={async () => {
@@ -140,7 +151,8 @@ export default function ThreatAnalyzer({ fixedModel, embedded = false, onResult 
           </div>
         </section>
         <section className="workspace-panel"><div className="workspace-panel-heading"><h2>Recommended action</h2></div>
-          <p className="workspace-muted">{ACTIONS[label?.toLowerCase()] || 'Review the investigation evidence before acting.'}</p>
+          <p className="workspace-muted">{closePrediction ? 'Review the model evidence, compare another model, or check an independent source before acting.' :
+            ACTIONS[label?.toLowerCase()] || 'Review the investigation evidence before acting.'}</p>
           <Link className="workspace-inline-link" to={'/dynamic-analysis' + actionsParam}>Open dynamic inspection <ArrowRight size={15} /></Link>
         </section>
       </div>
