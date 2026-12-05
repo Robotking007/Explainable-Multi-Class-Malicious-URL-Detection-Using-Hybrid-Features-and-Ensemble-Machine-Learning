@@ -10,7 +10,7 @@ const classes = {
   benign: { name: 'Benign', icon: ShieldCheck, color: '#54d7af', description: 'URLs the model classified as legitimate.', action: 'Confirm the destination independently before entering credentials or downloading a file. A benign model prediction cannot guarantee safety.' },
   phishing: { name: 'Phishing', icon: Fish, color: '#ffc471', description: 'URLs the model associated with deceptive credential or information requests.', action: 'Avoid submitting information and confirm the destination using a known channel. Preserve the URL and observed evidence for review.' },
   malware: { name: 'Malware URLs', icon: Bug, color: '#ff899a', description: 'URLs the model associated with potentially harmful downloads or delivery infrastructure.', action: 'Avoid opening downloads. Preserve the URL and correlate already-known hashes in the file investigation workspace.' },
-  defacement: { name: 'Defacement', icon: FileWarning, color: '#b5a0ff', description: 'URLs the model associated with unauthorized changes to site content.', action: 'Confirm the observation with the site operator. Use a separately verified destination for sensitive transactions.' },
+  defacement: { name: 'Defacement', icon: FileWarning, color: '#b5a0ff', description: 'Review URL scans classified as possible website defacement.', action: 'The URL model estimates defacement risk from URL and infrastructure signals. Confirm suspected content changes with the site operator.' },
 };
 
 function Evidence({ id, category }) {
@@ -51,12 +51,15 @@ export default function ThreatClass() {
     </div>
     <div className="class-guide">
       <section><h2>Analyst response</h2><p>{item.action}</p></section>
-      <section><h2>Class performance</h2><p>Recorded class metrics. Each model used its own holdout.</p>
+      <section><h2>Class performance</h2><p>Per-class metrics from saved model evaluations.</p>
         {evaluations.loading ? <Busy text="Loading evaluation" /> : scores.length ?
           <div className="workspace-table-wrap"><table className="workspace-table class-scores"><thead><tr><th>Model</th><th>Precision</th><th>Recall</th><th>F1</th></tr></thead><tbody>{scores.map(([name, score]) => <tr key={name}><td>{name}</td><td>{score.precision?.toFixed(3) ?? '—'}</td><td>{score.recall?.toFixed(3) ?? '—'}</td><td>{score['f1-score'].toFixed(3)}</td></tr>)}</tbody></table></div> :
           <p>Class performance is unavailable in this deployment.</p>}</section>
     </div>
-    <ScopedHistory scope={{ kind: 'url', classification: category }} title={item.name + ' classification history'} onSelect={setSelected} returnPath={pathname} />
+    <ScopedHistory key={category} scope={{ kind: 'url', classification: category }}
+      title={item.name + ' classification history'}
+      emptyMessage={category === 'defacement' ? 'No saved URL scans were classified as Defacement for these dates. Run a URL model in Threat Analyzer to add new scans.' : undefined}
+      onSelect={setSelected} returnPath={pathname} />
     {selected && <Evidence id={selected} category={category} />}
   </div>;
 }

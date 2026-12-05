@@ -5,7 +5,7 @@ import api from '../../services/api';
 import { downloadFile, useResource } from '../../services/workspace';
 import { Busy, DateInputs, ErrorNotice, Pagination, displayTime } from './WorkspaceUI';
 
-export default function ScopedHistory({ scope, title = 'Investigation history', returnPath, onSelect, revision = 0 }) {
+export default function ScopedHistory({ scope, title = 'Investigation history', emptyMessage = 'No saved investigations match this view.', returnPath, onSelect, revision = 0 }) {
   const [params, setParams] = useSearchParams();
   const dates = { start: params.get('start') || '', end: params.get('end') || '' };
   const [page, setPage] = useState(1);
@@ -62,6 +62,6 @@ export default function ScopedHistory({ scope, title = 'Investigation history', 
         <td><div className="workspace-actions">{onSelect && <button className="workspace-inline-link" onClick={() => onSelect(item.id)}>Open</button>}
         <Link className="workspace-inline-link" to={'/scan-history?scan=' + encodeURIComponent(item.id)} state={{ returnPath: returnPath && returnPath + (params.size ? '?' + params.toString() : '') }}>Evidence & reports</Link></div></td></tr>)}</tbody></table></div>
       <Pagination page={page} size={10} total={listing.data.total} onChange={setPage} />
-    </> : !listing.error && <p className="scope-empty">No saved investigations match this view.</p>}
+    </> : !listing.error && <p className="scope-empty">{emptyMessage}</p>}
   </section>;
 }

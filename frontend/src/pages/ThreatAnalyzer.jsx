@@ -9,7 +9,7 @@ import CloudFileAnalysis from '../components/workspace/CloudFileAnalysis';
 import api, { urlAnalysisTimeout } from '../services/api';
 import { webUrl } from '../utils/webUrl';
 
-const METHODS = [['auto', 'Automatic'], ['dl', 'HybridURLNet'], ['gnn', 'URLInfraGNN'], ['ensemble', 'Soft-voting ensemble'],
+const METHODS = [['auto', 'Automatic (all three models)'], ['dl', 'HybridURLNet'], ['gnn', 'URLInfraGNN'], ['ensemble', 'Soft-voting ensemble'],
   ['falcon', 'CrowdStrike Falcon Sandbox'], ['abuse', 'abuse.ch Threat Intelligence'], ['metadefender', 'MetaDefender Cloud']];
 const LOOKUPS = {
   falcon: {
@@ -108,7 +108,9 @@ export default function ThreatAnalyzer({ fixedModel, embedded = false, onResult 
   const intelligenceMatch = result?.threat_intelligence === 'matched';
   const unresolved = result?.classification === 'unresolved';
   const comparison = result?.model_comparison;
-  const modelsDisagree = comparison && comparison.classification !== label;
+  const modelResults = Object.values(result?.model_results || {});
+  const modelsDisagree = new Set(modelResults.map(item => item.classification)).size > 1 ||
+    (comparison && comparison.classification !== label);
   const risk = intelligenceMatch || unresolved || result?.dns_status === 'unavailable' ? null : result?.risk_level;
   const actionsParam = result ? '?url=' + encodeURIComponent(target) + '&scan=' + encodeURIComponent(result.scan_id) : '';
   const probabilities = Object.entries(result?.probabilities || {})
@@ -186,10 +188,11 @@ export default function ThreatAnalyzer({ fixedModel, embedded = false, onResult 
       <div className="analyzer-verdict">
         <section className="workspace-panel"><div className="workspace-panel-heading"><div><h2>Model prediction</h2><p className="technical break-all">{target}</p></div><ShieldAlert size={20} /></div>
           <div className="verdict-line"><span className={'classification-chip ' + String(label).toLowerCase()}>{label || 'Unavailable'}</span>
-            <strong>{score == null ? '—' : (score * 100).toFixed(1) + '%'}</strong><span className="confidence-label">model score</span></div>
+            <strong>{score == null ? '—' : (score * 100).toFixed(1) + '%'}</strong><span className="confidence-label">{modelResults.length ? 'combined score' : 'model score'}</span></div>
           {modelsDisagree && <div className="verdict-uncertainty" role="status">
             <strong>Models disagree · review recommended</strong>
-            <p>{comparison.model_name} predicted {comparison.classification} ({(comparison.confidence * 100).toFixed(1)}%).</p>
+            <p>{comparison ? `${comparison.model_name} predicted ${comparison.classification} (${(comparison.confidence * 100).toFixed(1)}%).` :
+              'The models returned different classes. The overall verdict uses their averaged probabilities.'}</p>
           </div>}
           {closePrediction && <div className="verdict-uncertainty">
             <strong>Close scores · review recommended</strong>
@@ -224,12 +227,18 @@ export default function ThreatAnalyzer({ fixedModel, embedded = false, onResult 
               <strong>{(probability * 100).toFixed(1)}%</strong>
             </div>)}</div> :
             <p className="workspace-muted">This result has no class probability distribution.</p>}
+          {!!modelResults.length && <div className="flagship-result">
+            <div className="workspace-panel-heading"><h3>Individual model predictions</h3></div>
+            <div className="workspace-health-list">{modelResults.map(item => <div key={item.model_name}>
+              <span>{item.model_name}</span><strong>{item.classification} · {(item.confidence * 100).toFixed(1)}%</strong>
+            </div>)}</div>
+          </div>}
         </section>
       </div>
       <div className="analyzer-followup">
-        <section className="workspace-panel"><div className="workspace-panel-heading"><div><h2>{attention ? 'Infrastructure attention' : 'Recorded model evidence'}</h2><p>{result.explanation_source || (attention ? 'Model attention weights' : 'Features returned with this result')}</p></div></div>
+        <section className="workspace-panel"><div className="workspace-panel-heading"><div><h2>{modelResults.length ? 'Combined model evidence' : attention ? 'Infrastructure attention' : 'Recorded model evidence'}</h2><p>{result.explanation_source || (attention ? 'Model attention weights' : 'Features returned with this result')}</p></div></div>
           {features.length ? <div className="workspace-health-list">{features.slice(0, 8).map((feature, index) => <div key={(feature.feature || feature.node) + index}>
-            <span>{feature.feature || feature.node}</span><strong className="technical">{feature.attention_weight ?? feature.attribution ?? feature.shap_value ?? feature.raw_value ?? '—'}</strong></div>)}</div> :
+            <span>{feature.feature || feature.node}</span><strong className="technical">{feature.attention_weight ?? feature.attribution ?? feature.shap_value ?? feature.raw_value ?? '—'}</strong></div>)}</div> : !modelResults.length &&
             <p className="workspace-muted">Open the explainability workbench for the serving model's supported explanation.</p>}
           {redacted && <p className="workspace-muted">URL follow-ups use the saved target with the query and fragment removed.</p>}
           <div className="workspace-actions">

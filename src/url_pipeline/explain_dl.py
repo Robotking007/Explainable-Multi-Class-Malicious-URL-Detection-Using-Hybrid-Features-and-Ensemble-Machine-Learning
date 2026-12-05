@@ -66,6 +66,8 @@ def predict_url_dl(
     url: str,
     top_k: int = 10,
     include_network_intel: bool = True,
+    *,
+    scores_only: bool = False,
 ) -> Dict[str, Any]:
     """
     Predicts class and returns SHAP attribution using the Deep Learning model.
@@ -89,13 +91,17 @@ def predict_url_dl(
         probs_tensor = model.predict_proba(x_tensor)[0]
         pred_idx = int(torch.argmax(probs_tensor).item())
         confidence = float(probs_tensor[pred_idx].item())
-        base_logit = float(model(torch.zeros_like(x_tensor))[0, pred_idx].item())
 
     predicted_class = label_mapping.get(pred_idx, str(pred_idx))
     probabilities = {
         label_mapping.get(i, str(i)): float(probs_tensor[i].item())
         for i in range(len(probs_tensor))
     }
+    if scores_only:
+        return {"predicted_class": predicted_class, "confidence": confidence, "probabilities": probabilities}
+
+    with torch.no_grad():
+        base_logit = float(model(torch.zeros_like(x_tensor))[0, pred_idx].item())
 
     # 4. SHAP feature attribution
     # GradientExplainer returns a list of arrays (one per class)

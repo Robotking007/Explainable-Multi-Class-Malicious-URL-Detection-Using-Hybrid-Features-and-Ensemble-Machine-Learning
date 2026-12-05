@@ -76,6 +76,7 @@ export default function ExplainableAI() {
     if (name) setSelected(current => current === name ? null : name);
   }
 
+  const modelResults = Object.values(explanation?.model_results || {});
   return <>
     <WorkspaceHeading label="Intelligence" title="Explainable AI" description="Inspect the evidence associated with an individual model prediction."
       actions={<Link className="soc-btn-secondary" to="/research/models">View model evaluations</Link>} />
@@ -84,14 +85,19 @@ export default function ExplainableAI() {
         <label>Target URL<input className="soc-input technical" required value={target} maxLength={4096}
           onChange={event => setTarget(event.target.value)} placeholder="https://example.com" /></label>
         <label>Inference model<select className="soc-input" value={model} onChange={event => setModel(event.target.value)}>
-          <option value="auto">Automatic</option><option value="dl">HybridURLNet</option><option value="gnn">URLInfraGNN</option><option value="ensemble">Soft-voting ensemble</option></select></label>
+          <option value="auto">Automatic (all three models)</option><option value="dl">HybridURLNet</option><option value="gnn">URLInfraGNN</option><option value="ensemble">Soft-voting ensemble</option></select></label>
         <button className="soc-btn-primary" disabled={loading}><BrainCircuit size={16} />Explain prediction</button>
       </form>
       <ErrorNotice error={error} />
     </section>
     <div className="explain-results" aria-busy={loading}>
     {loading ? <div className="investigation-stage"><Busy text="Loading attribution evidence" /></div> : explanation ? <div className="explain-layout">
-      <section className="workspace-panel explain-chart-panel" aria-label="Attribution evidence">
+      {modelResults.length ? <section className="workspace-panel explain-chart-panel" aria-label="Individual model predictions">
+        <h2>Individual model predictions</h2>
+        <div className="workspace-health-list">{modelResults.map(item => <div key={item.model_name}>
+          <span>{item.model_name}</span><strong>{item.classification} · {(item.confidence * 100).toFixed(1)}%</strong>
+        </div>)}</div>
+      </section> : <section className="workspace-panel explain-chart-panel" aria-label="Attribution evidence">
         <div className="workspace-panel-heading"><div><h2>{attention ? 'Graph attention weights' : 'Feature contributions'}</h2>
           <p>{attention ? 'Reported model weights' : 'Signed contributions for the predicted class from the explanation source'}</p></div>
           <select className="soc-input" aria-label="Sort explanations" value={ordering} onChange={event => { setRevealBars(false); setPreview(null); setOrdering(event.target.value); }}>
@@ -130,7 +136,7 @@ export default function ExplainableAI() {
             <p className="workspace-muted">{item.description}</p>
           </details>)}</div></> :
           <p className="workspace-muted">No quantitative attribution was returned for this prediction.</p>}
-      </section>
+      </section>}
       <aside className="explain-context" aria-label="Prediction context">
         <section className="workspace-panel"><div className="workspace-panel-heading"><div><h2>Prediction context</h2><p>{explanation.summary}</p></div><BrainCircuit size={19} /></div>
           {explanation.target_url && <p className="workspace-muted technical">{explanation.target_url}</p>}
@@ -141,7 +147,7 @@ export default function ExplainableAI() {
           {id && <Link className="workspace-inline-link" to={'/scan-history?scan=' + encodeURIComponent(id)}>Open investigation and reports <ArrowUpRight size={15} /></Link>}
         </section>
         <section className="workspace-panel"><div className="workspace-panel-heading"><div><h2>How to read this evidence</h2><p>Local explanation for the selected prediction</p></div><Info size={18} /></div>
-          <p className="workspace-muted">{attention ? METHOD.attention : METHOD.shap}</p>
+          <p className="workspace-muted">{modelResults.length ? 'The overall class probabilities are the equally weighted averages of the three models.' : attention ? METHOD.attention : METHOD.shap}</p>
           {!!probabilities.length && <div className="probability-list">{probabilities.map(([label, value]) => <div key={label}>
             <span>{label}</span><meter min="0" max="1" value={value} aria-label={label + ' probability'} /><strong>{(value * 100).toFixed(1)}%</strong></div>)}</div>}
         </section>

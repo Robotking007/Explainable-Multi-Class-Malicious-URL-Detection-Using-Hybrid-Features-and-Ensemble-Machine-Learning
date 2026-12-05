@@ -158,10 +158,16 @@ export default function InfrastructureGraph() {
                 {graphTarget && <dl className="infrastructure-entity-details"><div><dt>Website URL</dt><dd>{graphTarget}</dd></div></dl>}
               </>
             )}
-            <h3 className="infrastructure-model">Model output</h3>
-            <p className="workspace-muted">{graph.meta?.model_name || graph.meta?.gnnModel || 'Model source unavailable'}</p>
-            <p className="technical">{graph.meta?.verdict || 'Unavailable'} {graph.meta?.confidence == null ? '' : (graph.meta.confidence * 100).toFixed(1) + '%'}</p>
-            <p className="workspace-muted">Graph attention values describe model weights.</p>
+            <h3 className="infrastructure-model">URL classification</h3>
+            {graph.meta?.source_scan_id ? <>
+              <p className="workspace-muted">{graph.meta.model_name}</p>
+              <p className="technical">{graph.meta.verdict || 'Unavailable'} {graph.meta.confidence == null ? '' : (graph.meta.confidence * 100).toFixed(1) + '%'}</p>
+              {graph.meta.model_prediction && <p className="workspace-muted">
+                Model prediction {graph.meta.model_prediction.verdict} {(graph.meta.model_prediction.confidence * 100).toFixed(1)}%
+              </p>}
+              <Link className="workspace-inline-link" to={'/scan-history?scan=' + encodeURIComponent(graph.meta.source_scan_id)}>Open source URL scan</Link>
+            </> : <Link className="workspace-inline-link" to={'/threat-analyzer?url=' + encodeURIComponent(graphTarget || target)}>Analyze this URL in Threat Analyzer</Link>}
+            {!!graph.meta?.attention?.length && <h3 className="infrastructure-model">{graph.meta.gnnModel} attention weights</h3>}
             {Array.isArray(graph.meta?.attention) && graph.meta.attention.map((item, index) =>
               <div className="infrastructure-attention" key={index}><span>{item.node}</span><strong>{Number(item.attention_weight).toFixed(3)}</strong></div>)}
           </aside>

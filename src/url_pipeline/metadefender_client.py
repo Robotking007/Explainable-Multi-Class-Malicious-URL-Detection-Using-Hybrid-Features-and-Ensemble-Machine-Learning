@@ -1,4 +1,4 @@
-"""Read URL reputation results from MetaDefender Cloud."""
+"""Read URL reputation and file scan results from MetaDefender Cloud."""
 
 from os import getenv
 import re
@@ -7,6 +7,19 @@ from urllib.parse import quote
 import requests
 
 BASE_URL = "https://api.metadefender.com/v4"
+INCONCLUSIVE_REASONS = {
+    3: "The file could not be scanned.",
+    9: "The scan reached its archive depth limit.",
+    10: "No scan results were available.",
+    11: "The scan was stopped by the provider.",
+    12: "The file is encrypted.",
+    13: "The archive exceeded the scan size limit.",
+    14: "The archive exceeded the scan file-count limit.",
+    15: "The document is password protected.",
+    16: "The archive scan timed out.",
+    23: "The file type is unsupported.",
+    253: "The provider's scan limit was reached.",
+}
 
 
 def _headers() -> dict:
@@ -63,23 +76,57 @@ def file_result(data_id: str) -> dict:
         BASE_URL + "/file/" + quote(data_id, safe=""),
         headers=_headers(), timeout=(4, 12), allow_redirects=False,
     )
+    return _file_scan_summary(_response_json(response))
+
+
+def lookup_file_hash(sha256: str) -> dict | None:
+    response = requests.get(
+        BASE_URL + "/hash/" + quote(sha256, safe=""),
+        headers=_headers(), timeout=(4, 12), allow_redirects=False,
+    )
+    if response.status_code == 404:
+        return None
     payload = _response_json(response)
+    file_info = payload.get("file_info") or {}
+    if not isinstance(file_info, dict):
+        raise ValueError("Unexpected MetaDefender file metadata")
+    reported_hash = file_info.get("sha256")
+    if reported_hash and (not isinstance(reported_hash, str) or reported_hash.lower() != sha256):
+        raise ValueError("MetaDefender hash did not match the submitted file")
+    summary = _file_scan_summary(payload, hash_lookup=True)
+    return summary if summary["status"] == "completed" else None
+
+
+def _file_scan_summary(payload: dict, *, hash_lookup: bool = False) -> dict:
     process = payload.get("process_info") or {}
     scan = payload.get("scan_results") or {}
+    if not isinstance(process, dict) or not isinstance(scan, dict):
+        raise ValueError("Unexpected MetaDefender file scan payload")
     progress = process.get("progress_percentage")
+    if progress is None:
+        progress = scan.get("progress_percentage", 100 if hash_lookup else None)
     if type(progress) is not int or not 0 <= progress <= 100:
         raise ValueError("Unexpected MetaDefender scan progress")
-    if progress < 100:
-        return {"status": "pending", "progress": progress}
 
     total, detected, code = (scan.get(key) for key in ("total_avs", "total_detected_avs", "scan_all_result_i"))
+    if progress < 100 or code in (254, 255):
+        return {"status": "pending", "progress": min(progress, 99)}
+
     counts_valid = type(total) is int and type(detected) is int and 0 <= detected <= total
-    if not counts_valid or not total:
-        return {"status": "no_result", "progress": 100}
-    if code == 0 and detected == 0:
+    if counts_valid and detected:
+        verdict = "Detections reported"
+    elif type(code) is int and code in (1, 2, 26, 27, 28, 38):
+        verdict = {1: "Threat reported", 2: "Suspicious result", 26: "Suspicious result",
+                   27: "Likely malicious", 28: "Malicious", 38: "Known threat"}.get(code)
+    elif type(code) is int and code == 0 and counts_valid and total > 0:
         verdict = "No threats detected"
-    elif detected or code in {1, 2}:
-        verdict = "Detections reported" if detected else "Suspicious result"
     else:
-        return {"status": "no_result", "progress": 100}
-    return {"status": "completed", "progress": 100, "verdict": verdict, "engines": total, "detections": detected}
+        reason = INCONCLUSIVE_REASONS.get(code) if type(code) is int else None
+        return {"status": "no_result", "progress": 100,
+                "reason": reason or "The provider returned no conclusive malware scan result."}
+    summary = {"status": "completed", "progress": 100, "verdict": verdict}
+    if counts_valid and total:
+        summary.update(engines=total, detections=detected)
+    if isinstance(scan.get("start_time"), str):
+        summary["provider_scan_started_at"] = scan["start_time"][:60]
+    return summary

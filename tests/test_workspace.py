@@ -180,6 +180,43 @@ def test_exact_url_reputation_updates_saved_verdict_and_preserves_model_scores(w
     assert saved["evidence"]["threat_intelligence"] == "matched"
 
 
+@pytest.mark.parametrize("reputation", ["no_match", "matched"])
+def test_graph_reuses_saved_url_verdict_and_score(workspace, monkeypatch, reputation):
+    app, _, _, _ = workspace
+    from src.api import main
+    from url_pipeline import explain_gnn
+
+    monkeypatch.setenv("CYBERXAI_LOCAL_WORKSPACE", "true")
+    monkeypatch.setattr(main, "url_reputation", lambda _: reputation)
+    monkeypatch.setattr(explain_gnn, "predict_url_gnn", lambda _: {
+        "predicted_class": "benign", "confidence": 0.92,
+        "graph_attributions": [{"node": "DNS", "attention_weight": 0.5}],
+    })
+    client = TestClient(app, base_url="http://localhost:5173", client=("127.0.0.1", 50000), headers=HEADERS)
+    url = "https://example.com/"
+    scan = client.post("/api/url/predict", json={"url": url, "model_type": "ensemble"}).json()
+    headers = {"X-CyberXAI-Investigation": scan["scan_id"]}
+    response = client.post("/api/graph/infrastructure", json={"target": url}, headers=headers)
+    assert response.status_code == 200, response.text
+    graph = response.json()
+    assert graph["meta"]["source_scan_id"] == scan["scan_id"]
+    assert graph["meta"]["verdict"] == scan["classification"]
+    assert graph["meta"]["confidence"] == scan["confidence"]
+    assert graph["meta"]["model_name"] == scan["model_name"]
+    assert graph["meta"]["attention"] == [{"node": "DNS", "attention_weight": 0.5}]
+    assert "0.92" not in response.text
+    if reputation == "matched":
+        assert graph["meta"]["model_prediction"] == {"verdict": "phishing", "confidence": 0.82}
+
+    saved = client.get("/api/investigations/" + response.headers["x-investigation-id"]).json()
+    assert saved["classification"] == scan["classification"]
+    assert saved["confidence"] == scan["confidence"]
+    assert client.post("/api/graph/infrastructure", json={"target": url + "other"}, headers=headers).status_code == 400
+
+    standalone = client.post("/api/graph/infrastructure", json={"target": url}).json()
+    assert "verdict" not in standalone["meta"] and "confidence" not in standalone["meta"]
+
+
 def test_explicit_url_reputation_lookup_only_saves_matches(workspace, monkeypatch):
     app, _, _, _ = workspace
     from src.api import main
@@ -269,6 +306,10 @@ def test_cloud_file_scan_requires_consent_and_persists_completed_result(workspac
 
     def status(url, **_):
         calls.append(url)
+        if "/hash/" in url:
+            missing = response({"error": {"code": 404}})
+            missing.status_code = 404
+            return missing
         if calls.count(url) == 1:
             return response({"process_info": {"progress_percentage": 30}})
         return response({"process_info": {"progress_percentage": 100}, "scan_results": {
@@ -283,6 +324,7 @@ def test_cloud_file_scan_requires_consent_and_persists_completed_result(workspac
     assert not calls
     submitted = client.post("/api/metadefender/file", files=files, data={"consent": "true"})
     assert submitted.status_code == 202
+    assert submitted.json()["result_source"] == "new_scan"
     scan_id = submitted.headers["x-investigation-id"]
     assert submitted.json()["sha256"] == hashlib.sha256(content).hexdigest()
     endpoint = "/api/metadefender/file/" + scan_id
@@ -290,35 +332,100 @@ def test_cloud_file_scan_requires_consent_and_persists_completed_result(workspac
     completed = client.get(endpoint).json()
     assert completed["status"] == "completed" and completed["engines"] == 6 and completed["detections"] == 0
     assert client.get(endpoint).json() == completed
-    assert len(calls) == 3
+    assert len(calls) == 4
     saved = client.get("/api/investigations/" + scan_id).json()
     assert saved["kind"] == "cloud_file" and saved["status"] == "completed"
+    assert saved["classification"] == "No threats detected"
     other = TestClient(app, base_url="https://untrusted.example", headers=HEADERS)
     assert other.get(endpoint).status_code == 401
 
 
-def test_automatic_url_analysis_records_model_disagreement(workspace, monkeypatch):
+def test_cloud_file_hash_match_reuses_report_without_uploading(workspace, monkeypatch):
+    import hashlib
+    import json
+    from requests import Response
+    from url_pipeline import metadefender_client
+
+    app, _, _, _ = workspace
+    monkeypatch.setenv("CYBERXAI_LOCAL_WORKSPACE", "true")
+    monkeypatch.setenv("METADEFENDER_API_KEY", "fake-local-test-key")
+    content = b"CyberXAI hash match fixture"
+    digest = hashlib.sha256(content).hexdigest()
+
+    def lookup(url, **_):
+        assert url.endswith("/hash/" + digest)
+        response = Response()
+        response.status_code = 200
+        response._content = json.dumps({
+            "file_info": {"sha256": digest.upper()},
+            "scan_results": {"total_avs": 12, "total_detected_avs": 4, "scan_all_result_i": 1},
+        }).encode()
+        return response
+
+    def unexpected_upload(*args, **kwargs):
+        pytest.fail("A file with an existing report must not be uploaded")
+
+    monkeypatch.setattr(metadefender_client.requests, "get", lookup)
+    monkeypatch.setattr(metadefender_client.requests, "post", unexpected_upload)
+    client = TestClient(app, base_url="http://localhost:5173", client=("127.0.0.1", 50000), headers=HEADERS)
+    response = client.post("/api/metadefender/file", files={"file": ("fixture.txt", content)}, data={"consent": "true"})
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert report["result_source"] == "hash_match" and report["status"] == "completed"
+    assert report["detections"] == 4 and report["engines"] == 12
+    assert "data_id" not in report
+    assert client.get("/api/metadefender/file/" + report["scan_id"]).json() == report
+    history = client.get("/api/investigations/" + report["scan_id"]).json()
+    assert history["status"] == "completed" and history["classification"] == "Detections reported"
+
+
+@pytest.mark.parametrize("code", [0, 12, 23, 253])
+def test_cloud_file_unscanned_result_is_inconclusive(code):
+    from url_pipeline.metadefender_client import _file_scan_summary
+
+    report = _file_scan_summary({
+        "process_info": {"progress_percentage": 100},
+        "scan_results": {"total_avs": 0, "total_detected_avs": 0, "scan_all_result_i": code},
+    })
+    assert report["status"] == "no_result"
+    assert "verdict" not in report and report["reason"]
+
+
+def test_automatic_url_analysis_combines_and_saves_all_three_models(workspace, monkeypatch):
     app, _, _, _ = workspace
     from src.api import main
+    from url_pipeline import explain_dl, explain_gnn
 
     monkeypatch.setenv("CYBERXAI_LOCAL_WORKSPACE", "true")
-    monkeypatch.setattr(main, "_run_url_model", lambda url, model: ({
-        "url": url, "predicted_class": "phishing", "confidence": 0.839,
-    }, "deep_learning"))
-    monkeypatch.setattr(main, "predict_url", lambda url, *, scores_only: {
-        "predicted_class": "benign", "confidence": 0.4,
+    dl_scores = {"benign": 0.2, "phishing": 0.6, "malware": 0.1, "defacement": 0.1}
+    gnn_scores = {"phishing": 0.35, "benign": 0.55, "defacement": 0.05, "malware": 0.05}
+    voting_scores = {"benign": 0.8, "phishing": 0.1, "malware": 0.05, "defacement": 0.05}
+    monkeypatch.setattr(explain_dl, "predict_url_dl", lambda url, **kwargs: {
+        "predicted_class": "phishing", "confidence": 0.6, "probabilities": dl_scores,
     })
+    monkeypatch.setattr(explain_gnn, "predict_url_gnn", lambda url: {"probabilities": gnn_scores})
+    monkeypatch.setattr(main, "predict_url", lambda url, *, scores_only: {"probabilities": voting_scores})
     client = TestClient(app, base_url="http://localhost:5173", client=("127.0.0.1", 50000), headers=HEADERS)
     response = client.post("/api/url/predict", json={"url": "https://example.com/", "model_type": "auto"})
-    assert response.status_code == 200
+    assert response.status_code == 200, response.text
     result = response.json()
-    assert result["classification"] == "phishing" and result["confidence"] == 0.839
-    assert result["model_comparison"]["classification"] == "benign"
-    assert result["model_comparison"]["confidence"] == 0.4
+    assert result["classification"] == "benign" and result["model_type"] == "combined"
+    expected = {label: (dl_scores[label] + gnn_scores[label] + voting_scores[label]) / 3 for label in dl_scores}
+    assert result["confidence"] == pytest.approx(expected["benign"])
+    assert result["probabilities"] == pytest.approx(expected)
+    assert list(result["model_results"]) == ["deep_learning", "gnn", "ensemble"]
+    assert result["model_results"]["deep_learning"]["classification"] == "phishing"
     saved = client.get("/api/investigations/" + result["scan_id"]).json()
-    assert saved["evidence"]["model_comparison"] == result["model_comparison"]
+    assert saved["evidence"]["model_results"] == result["model_results"]
+    explanation = client.get("/api/explainability/" + result["scan_id"]).json()
+    assert explanation["model_results"] == result["model_results"] and explanation["output_value"] == result["confidence"]
     manual = client.post("/api/url/predict", json={"url": "https://example.com/", "model_type": "dl"})
-    assert manual.status_code == 200 and "model_comparison" not in manual.json()
+    assert manual.status_code == 200 and "model_results" not in manual.json()
+    assert manual.json()["classification"] == "phishing"
+
+    monkeypatch.setattr(explain_gnn, "predict_url_gnn", lambda url: {"probabilities": {}})
+    failure = client.post("/api/url/predict", json={"url": "https://example.com/", "model_type": "auto"})
+    assert failure.status_code == 503 and "x-investigation-id" not in failure.headers
 
 
 @pytest.mark.parametrize(("dns_status", "status_code", "message"), [

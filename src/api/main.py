@@ -36,6 +36,7 @@ import socket
 import subprocess
 import sys
 import time
+from math import isfinite
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -70,7 +71,7 @@ from api.chatbot import ask_chatbot  # noqa: E402
 logger = logging.getLogger(__name__)
 
 from .accounts import DEMO_WORKSPACE_ID, allowed_origins, flag, rate_limit, request_guard, router as account_router, workspace_identity
-from .investigations import InvestigationRoute, owned_scan, redact_target, router as investigation_router
+from .investigations import INVESTIGATION_HEADER, InvestigationRoute, owned_scan, redact_target, router as investigation_router
 from .store import AnalysisResult, Session, record_activity, utcnow
 
 app = FastAPI(title="CyberXAI Detection API")
@@ -244,6 +245,7 @@ FEATURE_DESCRIPTIONS = {
 
 
 URL_PROVENANCE = {
+    "combined": ("Combined URL models", "Equal-weight soft voting", "Mean class probabilities from HybridURLNet, URLInfraGNN, and the voting ensemble"),
     "deep_learning": ("HybridURLNet", "GradientSHAP", "HybridURLNet class logit"),
     "gnn": ("URLInfraGNN", "Graph attention weights", "URLInfraGNN layer 2 edge attention"),
     "ensemble": ("URL voting ensemble", "Random Forest TreeSHAP",
@@ -254,6 +256,7 @@ URL_MODEL_KEYS = {
     "gnn": "gnn", "graph": "gnn", "urlinfragnn": "gnn",
     "ensemble": "ensemble", "classical": "ensemble", "rf": "ensemble", "url voting ensemble": "ensemble",
 }
+URL_CLASSES = ("benign", "phishing", "malware", "defacement")
 
 
 def url_model_provenance(served_model: str) -> dict:
@@ -288,7 +291,9 @@ def format_url_explanation(result: dict, served_model: str) -> dict:
     summary = f"{model_type} predicted {pred_class or 'an unavailable class'}."
     if confidence is not None:
         summary = f"{model_type} predicted {pred_class} with {confidence:.1%} confidence."
-    if not features:
+    if served_model == "combined":
+        summary += " Each of the three models contributed equally to the class probabilities."
+    elif not features:
         summary += " Feature attribution is unavailable for this result."
     return {
         **provenance,
@@ -299,6 +304,7 @@ def format_url_explanation(result: dict, served_model: str) -> dict:
         "output_value": confidence,
         "summary": summary,
         "top_features": features,
+        **({"model_results": result["model_results"]} if "model_results" in result else {}),
     }
 
 
@@ -321,14 +327,43 @@ def _run_url_model(url: str, requested: str) -> tuple[dict, str]:
         if selection != "auto":
             served = URL_MODEL_KEYS[selection]
             return serve(served), served
-        if (ROOT / "models" / "url_dl_model.pt").is_file():
-            try:
-                return serve("deep_learning"), "deep_learning"
-            except Exception:
-                logger.warning("Automatic URL analysis fell back to the voting ensemble", exc_info=True)
-        return serve("ensemble"), "ensemble"
+        from url_pipeline.explain_dl import predict_url_dl
+
+        component_results = {}
+        probabilities = dict.fromkeys(URL_CLASSES, 0.0)
+        for model_key, result in (
+            ("deep_learning", predict_url_dl(url, scores_only=True)),
+            ("gnn", serve("gnn")),
+            ("ensemble", predict_url(url, scores_only=True)),
+        ):
+            scores = result["probabilities"]
+            if scores.keys() != probabilities.keys() or any(not isfinite(value) or not 0 <= value <= 1 for value in scores.values()):
+                raise ValueError(f"{model_key} returned invalid URL class probabilities")
+            total = sum(scores.values())
+            if total <= 0:
+                raise ValueError(f"{model_key} returned empty URL class probabilities")
+            classification = max(scores, key=scores.get)
+            component_results[model_key] = {
+                "model_name": URL_PROVENANCE[model_key][0],
+                "classification": classification,
+                "confidence": scores[classification],
+                "probabilities": scores,
+            }
+            for label in URL_CLASSES:
+                probabilities[label] += scores[label] / total
+        probabilities = {label: score / len(component_results) for label, score in probabilities.items()}
+        classification = max(probabilities, key=probabilities.get)
+        return {
+            "url": url,
+            "predicted_class": classification,
+            "confidence": probabilities[classification],
+            "probabilities": probabilities,
+            "model_results": component_results,
+        }, "combined"
     except Exception as exc:
         logger.exception("URL model request failed")
+        if selection == "auto":
+            raise HTTPException(503, "Combined URL analysis requires all three models. Try again or select an individual model.") from exc
         raise HTTPException(503, "The URL model is currently unavailable") from exc
 
 
@@ -415,16 +450,6 @@ def url_predict(
     if reputation == "matched":
         res["model_confidence"] = res.get("confidence")
         res["confidence"] = None
-    elif mtype == "auto" and served_model == "deep_learning" and cls in {"phishing", "malware", "defacement"}:
-        try:
-            comparison = predict_url(cleaned_url, scores_only=True)
-            res["model_comparison"] = {
-                "model_name": URL_PROVENANCE["ensemble"][0],
-                "classification": comparison["predicted_class"],
-                "confidence": comparison["confidence"],
-            }
-        except Exception:
-            logger.warning("URL model comparison was unavailable", exc_info=True)
     for feature in res.get("top_features") or []:
         name = feature.get("feature")
         if name in FEATURE_LABELS:
@@ -493,7 +518,7 @@ def call_metadefender(operation, *args):
 
 
 @app.post("/api/metadefender/file", status_code=202)
-def metadefender_file_submit(request: Request, file: UploadFile = File(...), consent: bool = Form(False)):
+def metadefender_file_submit(request: Request, response: Response, file: UploadFile = File(...), consent: bool = Form(False)):
     with file.file as contents:
         if not consent:
             raise HTTPException(400, "Confirm that the file can be sent to MetaDefender Cloud")
@@ -507,12 +532,19 @@ def metadefender_file_submit(request: Request, file: UploadFile = File(...), con
             digest.update(chunk)
         if not size:
             raise HTTPException(400, "File is empty")
-        contents.seek(0)
         name = (file.filename or "sample.bin").replace("\\", "/").rsplit("/", 1)[-1][:255] or "sample.bin"
+        evidence = {
+            "scan_id": f"cloud-{uuid4().hex}", "filename": name, "file_size": size,
+            "sha256": digest.hexdigest(), "provider": "MetaDefender Cloud",
+        }
+        existing = call_metadefender(metadefender_client.lookup_file_hash, evidence["sha256"])
+        if existing:
+            response.status_code = 200
+            return {**evidence, **existing, "result_source": "hash_match"}
+        contents.seek(0)
         data_id = call_metadefender(metadefender_client.submit_file, contents, name)
     return {
-        "scan_id": f"cloud-{uuid4().hex}", "filename": name, "file_size": size, "sha256": digest.hexdigest(),
-        "provider": "MetaDefender Cloud", "data_id": data_id, "status": "pending", "progress": 0,
+        **evidence, "data_id": data_id, "status": "pending", "progress": 0, "result_source": "new_scan",
     }
 
 
@@ -536,6 +568,7 @@ def metadefender_file_status(scan_id: str, request: Request):
         if scan.status == "pending":
             result.evidence = {**result.evidence, **update}
             scan.status = update["status"]
+            scan.classification = update.get("verdict")
             scan.completed_at = utcnow()
         return result.evidence
 
@@ -760,6 +793,7 @@ def url_intelligence_endpoint(
 @app.get("/graph/")
 @app.post("/graph/")
 def graph_infrastructure_endpoint(
+    request: Request,
     req: Optional[GraphRequest] = None,
     target: Optional[str] = Query(None),
     url: Optional[str] = Query(None),
@@ -774,6 +808,27 @@ def graph_infrastructure_endpoint(
     if not target_url:
         raise HTTPException(400, "A URL is required")
     domain = _parse_web_target(target_url).hostname
+    saved_prediction = {}
+    parent_id = request.headers.get(INVESTIGATION_HEADER)
+    if parent_id:
+        with Session() as db:
+            scan = owned_scan(db, request.state.identity.id, parent_id)
+            if scan.kind != "url" or scan.target != redact_target(target_url):
+                raise HTTPException(400, "Related evidence must match the saved URL")
+            result = db.get(AnalysisResult, scan.id)
+            evidence = result.evidence if result else {}
+            saved_prediction = {
+                "source_scan_id": scan.id,
+                "model_type": scan.model,
+                "model_name": evidence.get("model_name") or url_model_provenance(scan.model)["model_name"],
+                "verdict": scan.classification,
+                "confidence": scan.confidence,
+            }
+            if evidence.get("model_confidence") is not None:
+                saved_prediction["model_prediction"] = {
+                    "verdict": evidence.get("predicted_class"),
+                    "confidence": evidence["model_confidence"],
+                }
     _verify_web_target_dns(domain)
     from url_pipeline.explain_gnn import predict_url_gnn
     try:
@@ -782,19 +837,13 @@ def graph_infrastructure_endpoint(
         logger.exception("Infrastructure graph prediction failed")
         raise HTTPException(503, "The GNN model is unavailable") from exc
 
-    pred_class = prediction["predicted_class"]
-    confidence = prediction["confidence"]
     asn_info = prediction.get("asn_info") or {}
     ip = asn_info.get("resolved_ip")
     asn = asn_info.get("asn")
     nodes = [
         {
             "id": "url-root", "type": "urlNode", "position": {"x": 250, "y": 50},
-            "data": {
-                "label": target_url, "category": "Target URL",
-                "risk": "Safe" if pred_class.lower() == "benign" else "Suspicious",
-                "details": f"GNN verdict: {pred_class} ({confidence:.1%})",
-            },
+            "data": {"label": target_url, "category": "Target URL"},
         },
         {
             "id": "domain-1", "type": "domainNode", "position": {"x": 100, "y": 190},
@@ -823,9 +872,7 @@ def graph_infrastructure_endpoint(
         "edges": edges,
         "meta": {
             "gnnModel": "URLInfraGNN",
-            **url_model_provenance("gnn"),
-            "verdict": pred_class,
-            "confidence": confidence,
+            **saved_prediction,
             "attention": prediction.get("graph_attributions"),
         },
     }

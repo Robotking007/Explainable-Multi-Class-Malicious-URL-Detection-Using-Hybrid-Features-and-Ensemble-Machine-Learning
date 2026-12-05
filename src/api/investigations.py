@@ -129,6 +129,8 @@ def save_analysis(user_id, kind, data, params, elapsed, parent_id):
     classification = None if hash_only else data.get("predicted_class") or data.get("classification") or data.get("prediction") or meta.get("verdict")
     if kind == "url":
         classification = data.get("classification") or classification
+    if kind == "cloud_file":
+        classification = data.get("verdict")
     scan_id = data.get("scan_id") or new_id()
     filename = data.get("filename")
     if isinstance(filename, str):
@@ -145,7 +147,7 @@ def save_analysis(user_id, kind, data, params, elapsed, parent_id):
             )
             if not same_url and not same_file:
                 raise HTTPException(400, "Related evidence must match the saved URL or file hash")
-        status = "hash_only" if hash_only else "pending" if kind == "cloud_file" else "completed"
+        status = "hash_only" if hash_only else data["status"] if kind == "cloud_file" else "completed"
         scan = Scan(
             id=scan_id, user_id=user_id, parent_id=parent_id, kind=kind,
             target=target if has_target else filename,

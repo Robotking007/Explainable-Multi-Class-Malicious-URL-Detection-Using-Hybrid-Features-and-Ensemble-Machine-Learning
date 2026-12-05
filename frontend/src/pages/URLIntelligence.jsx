@@ -70,7 +70,9 @@ export default function URLIntelligence() {
         </section>
         <section className="soc-card workspace-panel"><div className="workspace-panel-heading"><div><h2>URL features</h2><p>Properties extracted from the submitted URL</p></div><Network size={18} /></div>
           <Facts entries={Object.entries(values).map(([key, label]) => [label, result.features?.[key]])} />
-          <Link className="workspace-inline-link" to={'/infrastructure-graph?url=' + encodeURIComponent(result.domain)}>View infrastructure graph</Link>
+          <Link className="workspace-inline-link" to={'/infrastructure-graph?' + new URLSearchParams(
+            parent ? { url, scan: parent } : { url: result.domain },
+          )}>View infrastructure graph</Link>
         </section>
       </div>
       <section className="soc-card workspace-panel"><div className="workspace-panel-heading"><div><h2>Observed DNS records</h2><p>Records returned by the lookup</p></div><Server size={18} /></div>
