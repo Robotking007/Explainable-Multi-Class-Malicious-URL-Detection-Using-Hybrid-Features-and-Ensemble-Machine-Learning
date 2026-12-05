@@ -1054,9 +1054,11 @@ async def dynamic_analysis_preview(socket: WebSocket):
                 if not frame:
                     await socket.send_json({"error": "The isolated browser could not open this page."})
                 while frame:
-                    await socket.send_bytes(frame)
-                    with fail_after(55):
-                        frame = await to_thread.run_sync(read_frame, process, abandon_on_cancel=True)
+                    if frame.startswith(b"{"):
+                        await socket.send_text(frame.decode("utf-8"))
+                    else:
+                        await socket.send_bytes(frame)
+                    frame = await to_thread.run_sync(read_frame, process, abandon_on_cancel=True)
                 await socket.close()
             except (WebSocketDisconnect, OSError, TimeoutError):
                 if socket.client_state is WebSocketState.CONNECTED:

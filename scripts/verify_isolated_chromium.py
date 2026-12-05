@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -31,6 +32,12 @@ def inspect_fixture():
                 self.send_header("Location", "/ready")
                 self.end_headers()
                 return
+            if self.path == "/next":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b'<!doctype html><h1>Next preview document</h1><input value="redact-fixture-value">')
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
@@ -43,6 +50,7 @@ def inspect_fixture():
                 b'document.querySelector("#tick").textContent = ++tick; }, 150);</script>'
                 b'<button style="position:absolute;top:10px;left:10px" onclick="fetch(\'/preview-input/click\')">Click</button>'
                 b'<input style="position:absolute;top:50px;left:10px" oninput="fetch(\'/preview-input/text\')">'
+                b'<a href="/next" style="position:fixed;top:90px;left:10px">Next page</a>'
                 b'<div style="height:1500px"></div><script>addEventListener("scroll", () => fetch("/preview-input/scroll"));</script>'
             )
 
@@ -74,33 +82,62 @@ def inspect_fixture():
     if profile["external_form_hosts"] != ["example.org"] or profile["password_fields"] != 2 or profile["hidden_iframes"] != 1:
         raise RuntimeError("The inspection reported unexpected form, password, or iframe evidence")
     print(json.dumps({"browser": method, "redirects": statuses, "rendered_title": title, "network": "loopback only",
-                      "external_form_hosts": profile["external_form_hosts"], "live_preview": "screencast, click, text, scroll"}))
+                      "external_form_hosts": profile["external_form_hosts"], "live_preview": "screencast, click, text, scroll, DOM navigation"}))
 
 
 def verify_live_frames(url, interactions):
     agent = Path(__file__).with_name("dynamic_agent.py")
-    with subprocess.Popen([sys.executable, str(agent), "--preview"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as worker:
+    with subprocess.Popen([sys.executable, str(agent), "--preview"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as worker:
+        def read_packet(deadline):
+            def read_exactly(size):
+                data = bytearray()
+                while len(data) < size:
+                    if not select.select([worker.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                        raise RuntimeError("Timed out waiting for live preview evidence")
+                    part = worker.stdout.read(size - len(data))
+                    if not part:
+                        raise RuntimeError("The live preview worker closed its output")
+                    data.extend(part)
+                return bytes(data)
+
+            return read_exactly(int.from_bytes(read_exactly(4), "big"))
+
+        def send_commands(commands):
+            worker.stdin.write("".join(json.dumps(command) + "\n" for command in commands).encode("ascii"))
+
         try:
-            worker.stdin.write((json.dumps({"url": url}) + "\n").encode("ascii"))
-            worker.stdin.flush()
+            send_commands([{"url": url}])
             images = []
-            for _ in range(2):
-                if not select.select([worker.stdout], [], [], 15)[0]:
-                    raise RuntimeError("The live preview did not send a frame")
-                images.append(worker.stdout.read(int.from_bytes(worker.stdout.read(4), "big")))
-            if not all(image.startswith(b"\xff\xd8") for image in images) or images[0] == images[1]:
+            initial_dom = None
+            deadline = time.monotonic() + 15
+            while len(images) < 2 or initial_dom is None:
+                packet = read_packet(deadline)
+                if packet.startswith(b"\xff\xd8"):
+                    if len(images) < 2:
+                        images.append(packet)
+                elif packet.startswith(b"{"):
+                    initial_dom = json.loads(packet)
+            if images[0] == images[1] or initial_dom["url"] != url or "CyberXAI Chromium check" not in initial_dom["html"]:
                 raise RuntimeError("The live preview did not capture the changing page")
             commands = [
                 {"type": "down", "x": 26, "y": 20}, {"type": "up", "x": 26, "y": 20},
                 {"type": "down", "x": 40, "y": 60}, {"type": "up", "x": 40, "y": 60},
                 {"type": "key", "key": "x"}, {"type": "wheel", "deltaX": 0, "deltaY": 400},
             ]
-            for command in commands:
-                worker.stdin.write((json.dumps(command) + "\n").encode("ascii"))
-            worker.stdin.flush()
+            send_commands(commands)
             for action, event in interactions.items():
                 if not event.wait(5):
                     raise RuntimeError(f"The isolated page did not receive {action} input")
+            send_commands([{"type": action, "x": 30, "y": 98} for action in ("down", "up")])
+            deadline = time.monotonic() + 10
+            while True:
+                packet = read_packet(deadline)
+                if packet.startswith(b"{"):
+                    updated = json.loads(packet)
+                    if updated["url"].endswith("/next"):
+                        if "Next preview document" not in updated["html"] or "redact-fixture-value" in updated["html"]:
+                            raise RuntimeError("The live DOM did not reflect the new page or included a form value")
+                        break
         finally:
             worker.stdin.close()
             worker.stdin = None
@@ -179,7 +216,7 @@ exec /usr/bin/env -i HOME=/home/check PATH=/usr/bin:/bin PYTHONPATH=/packages PL
                 str(extra_libs) if extra_libs else "", "filtered" if network_pid else "loopback",
                 *(worker_args or ("--fixture",)),
             ],
-            check=True, timeout=65,
+            check=True, timeout=None if worker_args == ("--preview",) else 65,
         )
 
 

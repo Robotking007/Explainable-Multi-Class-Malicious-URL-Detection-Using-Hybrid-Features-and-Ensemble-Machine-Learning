@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, FileCode, FileScan, GitBranch, LockKeyhole, Monitor, ScanLine } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
+import beautify from 'js-beautify';
+import Prism from 'prismjs';
 import { Busy, EmptyPanel, ErrorNotice, WorkspaceHeading } from '../components/workspace/WorkspaceUI';
-import FalconUrlReports from '../components/workspace/FalconUrlReports';
 import api from '../services/api';
 import { useBackend } from '../context/BackendContext';
 import { webUrl } from '../utils/webUrl';
@@ -35,7 +36,35 @@ const REMOTE_KEYS = new Set([
   'Backspace', 'Delete', 'Enter', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown',
 ]);
 
-function LivePreview({ url, enabled }) {
+function renderCode(tokens) {
+  if (typeof tokens === 'string') return tokens;
+  return tokens.map((token, index) => typeof token === 'string' ? token :
+    <span className={'token ' + token.type} key={index}>{renderCode(token.content)}</span>);
+}
+
+function DomSource({ initialHtml, liveDom }) {
+  const source = useDeferredValue(liveDom);
+  const html = source?.html ?? initialHtml;
+  const code = useMemo(() => {
+    if (!html) return null;
+    try {
+      const formatted = beautify.html(html, { indent_size: 2, indent_inner_html: true, wrap_line_length: 100 });
+      return renderCode(Prism.tokenize(formatted, Prism.languages.markup));
+    } catch {
+      return html;
+    }
+  }, [html]);
+
+  return <section className="soc-card workspace-panel flagship-result">
+    <div className="workspace-panel-heading"><div><h2>DOM source</h2>
+      <p className="break-all">{source ? 'Preview document · ' + source.url : 'Initial inspection capture'}</p></div><FileCode size={17} /></div>
+    {source?.truncated && <p className="workspace-muted">The preview document exceeds the source display limit. Showing its beginning.</p>}
+    {code ? <pre className="dynamic-dom-source" tabIndex={0} aria-label="Captured DOM HTML"><code>{code}</code></pre> :
+      <p className="workspace-muted">This inspection did not capture HTML.</p>}
+  </section>;
+}
+
+function LivePreview({ url, enabled, onDomChange }) {
   const { apiUrl } = useBackend();
   const connection = useRef(null);
   const canvas = useRef(null);
@@ -68,6 +97,7 @@ function LivePreview({ url, enabled }) {
     address.protocol = address.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = new WebSocket(address);
     connection.current = socket;
+    onDomChange(null);
     setError(null);
     setStatus('starting');
     let pending = null;
@@ -78,7 +108,12 @@ function LivePreview({ url, enabled }) {
     socket.addEventListener('message', async event => {
       if (connection.current !== socket) return;
       if (typeof event.data === 'string') {
-        setError(JSON.parse(event.data).error);
+        const message = JSON.parse(event.data);
+        if (message.type === 'dom') {
+          onDomChange(message);
+        } else if (message.error) {
+          setError(message.error);
+        }
         return;
       }
       pending = event.data;
@@ -170,9 +205,9 @@ export default function DynamicAnalysis() {
   const [params] = useSearchParams();
   const { backendMeta } = useBackend();
   const available = backendMeta?.features?.dynamic_analysis === true;
-  const reportsAvailable = backendMeta?.features?.falcon_url_reports === true;
   const [value, setValue] = useState(params.get('url') || params.get('query') || '');
   const [result, setResult] = useState(null);
+  const [liveDom, setLiveDom] = useState(null);
   const [id, setId] = useState(null);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -180,8 +215,9 @@ export default function DynamicAnalysis() {
 
   async function inspect(event) {
     event.preventDefault();
-    const lookup = reportsAvailable && event.nativeEvent.submitter?.value !== 'inspect';
+    if (busy || !available) return;
     setResult(null);
+    setLiveDom(null);
     setError(null);
     let url;
     try { url = webUrl(value); }
@@ -189,15 +225,12 @@ export default function DynamicAnalysis() {
     const signal = requestSignal();
     setBusy(true);
     try {
-      const endpoint = lookup ? '/api/dynamic-analysis/reports' : '/api/dynamic-analysis/start';
-      const response = await api.post(endpoint, { url }, {
+      const response = await api.post('/api/dynamic-analysis/start', { url }, {
         signal,
         headers: parent ? { 'X-CyberXAI-Investigation': parent } : undefined,
-        ...(!lookup && {
-          // Allow the WSL worker's 80-second deadline plus initial URL validation.
-          timeout: 100000,
-          timeoutErrorMessage: 'The isolated browser inspection timed out before returning evidence.',
-        }),
+        // Allow the WSL worker's 80-second deadline plus initial URL validation.
+        timeout: 100000,
+        timeoutErrorMessage: 'The isolated browser inspection timed out before returning evidence.',
       });
       if (signal.aborted) return;
       setResult(response.data);
@@ -212,23 +245,20 @@ export default function DynamicAnalysis() {
   const signatures = result?.js_behavior?.detected_threats || [];
   return <>
     <WorkspaceHeading label="Investigation" title="Dynamic Analysis"
-      description="Find existing Falcon Sandbox reports or inspect a page when an isolated browser is available." />
+      description="Inspect a page in an isolated browser and review the observed behavior." />
     <section className="soc-card workspace-panel flagship-panel">
       <div className="workspace-panel-heading"><div><h2>On-demand inspection</h2><p>Dynamic observations are recorded independently of URL model predictions.</p></div><FileScan size={19} /></div>
       <form className="flagship-form" onSubmit={inspect}>
         <label>Target URL<input className="soc-input technical" value={value} onChange={event => setValue(event.target.value)} disabled={busy} readOnly={!!parent}
           placeholder="https://example.com" required maxLength={4096} /></label>
-        {reportsAvailable && <button className="soc-btn-primary" type="submit" value="reports" disabled={busy}><FileScan size={16} />Find Falcon reports</button>}
-        <button className={reportsAvailable ? 'soc-btn-secondary' : 'soc-btn-primary'} type="submit" value="inspect" disabled={busy || !available}><ScanLine size={16} />Start inspection</button>
+        <button className="soc-btn-primary" type="submit" disabled={busy || !available}><ScanLine size={16} />Start inspection</button>
       </form>
-      {reportsAvailable && <p className="workspace-muted">Falcon receives the submitted URL without query parameters or fragments to look up existing reports.</p>}
       {!available && <p className="workspace-muted">Fresh browser inspection requires an isolated deployment.</p>}
       <ErrorNotice error={error} />
     </section>
-    {busy ? <section className="soc-card workspace-panel"><Busy text="Retrieving evidence" /></section> : result?.provider ? (
-      <FalconUrlReports result={result} investigationId={id} />
-    ) : result ? <>
-      <LivePreview url={result.url} enabled={available} />
+    {busy ? <section className="soc-card workspace-panel"><Busy text="Inspecting page in the isolated browser" /></section> : result ? <>
+      <LivePreview url={result.url} enabled={available} onDomChange={setLiveDom} />
+      <DomSource initialHtml={result.html_content} liveDom={liveDom} />
       <div className="workspace-overview-grid flagship-result">
         <section className="soc-card workspace-panel"><div className="workspace-panel-heading"><div><h2>Observed timeline</h2><p>{result.playwright_isolated_engine || 'Inspection method unavailable'}</p></div><GitBranch size={18} /></div>
           {!stages.length && <p className="workspace-muted">The backend did not return stage details.</p>}
@@ -262,11 +292,6 @@ export default function DynamicAnalysis() {
           {result.html_sha256 && <p className="workspace-muted technical break-all">Captured document SHA-256 {result.html_sha256}</p>}
         </section>
       </div>
-      <section className="soc-card workspace-panel flagship-result">
-        <div className="workspace-panel-heading"><h2>DOM source</h2><FileCode size={17} /></div>
-        {result.html_content ? <pre className="dynamic-dom-source" tabIndex={0} aria-label="Captured DOM HTML"><code>{result.html_content}</code></pre> :
-          <p className="workspace-muted">This inspection did not capture HTML.</p>}
-      </section>
     </> : !error && <section className="soc-card workspace-panel"><EmptyPanel icon={FileScan} title="No inspection started" text="Enter an authorized target and start inspection to collect observations." /></section>}
   </>;
 }

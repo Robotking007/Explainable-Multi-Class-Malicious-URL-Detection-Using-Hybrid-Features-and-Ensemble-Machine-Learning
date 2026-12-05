@@ -228,6 +228,8 @@ async def stream_live_preview() -> None:
 async def relay_live_page(page, context, reader):
     session = await context.new_cdp_session(page)
     frames = asyncio.Queue(maxsize=1)
+    output_lock = asyncio.Lock()
+    first_frame = asyncio.Event()
 
     async def on_frame(event):
         if frames.full():
@@ -238,13 +240,57 @@ async def relay_live_page(page, context, reader):
         except PlaywrightError:
             pass
 
-    def write_frame(frame):
-        sys.stdout.buffer.write(struct.pack("!I", len(frame)) + frame)
+    def write_packet(payload):
+        sys.stdout.buffer.write(struct.pack("!I", len(payload)) + payload)
         sys.stdout.buffer.flush()
+
+    async def send_packet(payload):
+        async with output_lock:
+            await asyncio.to_thread(write_packet, payload)
 
     async def send_frames():
         while True:
-            await asyncio.to_thread(write_frame, b64decode(await frames.get()))
+            await send_packet(b64decode(await frames.get()))
+            first_frame.set()
+
+    async def send_dom():
+        await first_frame.wait()
+        limit = 512 * 1024
+        previous = None
+        while not page.is_closed():
+            try:
+                snapshot = await page.evaluate("""limit => {
+                    if (!document.documentElement || document.readyState === 'loading') return null;
+                    const root = document.documentElement.cloneNode(true);
+                    for (const field of root.querySelectorAll('input, textarea, [contenteditable]')) {
+                        field.removeAttribute('value');
+                        if (field.matches('textarea, [contenteditable]:not([contenteditable="false"])')) {
+                            field.textContent = '';
+                        }
+                    }
+                    const doctype = document.doctype ? new XMLSerializer().serializeToString(document.doctype) + '\\n' : '';
+                    const html = doctype + root.outerHTML;
+                    return { url: (location.origin + location.pathname).slice(0, 2048),
+                             html: html.slice(0, limit), truncated: html.length > limit };
+                }""", limit)
+                if snapshot:
+                    html = snapshot["html"].encode("utf-8", errors="replace")
+                    message = {
+                        "type": "dom", "url": snapshot["url"],
+                        "html": html[:limit].decode("utf-8", errors="ignore"),
+                        "truncated": snapshot["truncated"] or len(html) > limit,
+                    }
+                    packet = json.dumps(message, ensure_ascii=False).encode("utf-8")
+                    if len(packet) > 1_000_000:
+                        message.update(html=html[:150_000].decode("utf-8", errors="ignore"), truncated=True)
+                        packet = json.dumps(message, ensure_ascii=False).encode("utf-8")
+                    if packet != previous:
+                        await send_packet(packet)
+                        previous = packet
+            except PlaywrightError:
+                # The document can be replaced while a navigation is in progress.
+                pass
+            await asyncio.sleep(1)
 
     async def receive_input():
         while line := await reader.readline():
@@ -275,9 +321,9 @@ async def relay_live_page(page, context, reader):
 
     session.on("Page.screencastFrame", on_frame)
     await session.send("Page.startScreencast", {"format": "jpeg", "quality": 70, "maxWidth": 960, "maxHeight": 600})
-    tasks = {asyncio.create_task(send_frames()), asyncio.create_task(receive_input())}
+    tasks = {asyncio.create_task(task()) for task in (send_frames, send_dom, receive_input)}
     try:
-        done, _ = await asyncio.wait(tasks, timeout=45, return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
     finally:

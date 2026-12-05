@@ -367,6 +367,10 @@ body { background: var(--workspace-bg); color: var(--workspace-text); font-famil
 .probability-list meter::-webkit-meter-optimum-value { background: #88aaff; border-radius: 6px; }
 .workspace-evidence details > p { padding: 8px 11px; }
 .dynamic-dom-source { max-height: 480px; overflow: auto; margin: 0; padding: 12px; border: 1px solid var(--workspace-border-soft); border-radius: 8px; background: var(--workspace-nav); color: var(--workspace-text); font: 12px/1.55 var(--workspace-code); white-space: pre-wrap; overflow-wrap: anywhere; }
+.dynamic-dom-source .token.tag, .dynamic-dom-source .token.keyword { color: #a1beff; }
+.dynamic-dom-source .token.attr-name, .dynamic-dom-source .token.property { color: #f4bf7a; }
+.dynamic-dom-source .token.attr-value, .dynamic-dom-source .token.string { color: #81d6a6; }
+.dynamic-dom-source .token.comment, .dynamic-dom-source .token.punctuation { color: var(--workspace-muted); }
 .dynamic-live-panel { width: min(100%, 680px); }
 .dynamic-viewport-preview { display: block; width: min(100%, 640px, 84svh); height: auto; border: 1px solid var(--workspace-border-soft); border-radius: 8px; }
 /* Investigation surfaces */
